@@ -98,6 +98,39 @@ pub struct Options<'a> {
     /// A CSS stylesheet that should be injected into the SVG. Can be used to overwrite
     /// certain attributes.
     pub style_sheet: Option<String>,
+
+    /// Whether `@media (prefers-color-scheme: dark)` and `light-dark()` choose the dark side.
+    ///
+    /// Default: `false`.
+    pub prefers_dark: bool,
+
+    /// Whether the fork's SVG 2 and CSS work is on, as a browser reads it. Left off, a document
+    /// parses to the tree upstream resvg builds, and what follows is ignored. It covers:
+    ///
+    /// - the lengths `rem`, `vw`, `vh`, `vmin`, `vmax`, `vi`, `vb`, `ch`, `Q`, `lh`, `rlh`, `cap`
+    ///   and `ic` (invalid when off, which is what resvg's reference images show);
+    /// - CSS values: `var()`, `calc()` and the other math functions, the modern colour functions,
+    ///   CSS `transform` values, and the `d` property;
+    /// - `@media`, `@supports` and `@layer` blocks;
+    /// - `textPath`'s `path` and `side`, `font-feature-settings`, the `font-variant-*` keywords,
+    ///   `font-stretch` percentages, `text-transform` and `white-space`;
+    /// - `transform-box`, `vector-effect: non-scaling-stroke`, `pathLength` on dashes, and
+    ///   `refX` and `refY` on `symbol`.
+    ///
+    /// Default: `false`.
+    pub modern_units: bool,
+
+    /// The most nodes the document may hold, `<use>` copies included.
+    /// Conversion stops with an error past it, before the nodes are allocated.
+    ///
+    /// Default: `None`, meaning one million.
+    pub max_nodes: Option<u32>,
+
+    /// The deepest nesting of elements, `<use>` expansion included.
+    /// Conversion stops with an error past it.
+    ///
+    /// Default: `None`, meaning 1024.
+    pub max_depth: Option<u32>,
 }
 
 impl Default for Options<'_> {
@@ -119,6 +152,10 @@ impl Default for Options<'_> {
             #[cfg(feature = "text")]
             fontdb: Arc::new(fontdb::Database::new()),
             style_sheet: None,
+            prefers_dark: false,
+            modern_units: false,
+            max_nodes: None,
+            max_depth: None,
         }
     }
 }

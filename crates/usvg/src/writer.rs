@@ -329,7 +329,7 @@ fn write_filters(tree: &Tree, opt: &WriteOptions, xml: &mut XmlWriter) {
                         }
                         filter::ColorMatrixKind::Saturate(value) => {
                             xml.write_svg_attribute(AId::Type, "saturate");
-                            xml.write_svg_attribute(AId::Values, &value.get());
+                            xml.write_svg_attribute(AId::Values, &value);
                         }
                         filter::ColorMatrixKind::HueRotate(angle) => {
                             xml.write_svg_attribute(AId::Type, "hueRotate");
@@ -1091,6 +1091,11 @@ impl XmlWriterExt for XmlWriter {
             ImageKind::SVG(tree) => {
                 svg_string = tree.to_string(&WriteOptions::default());
                 ("svg+xml", svg_string.as_bytes())
+            }
+            ImageKind::Decoded(_) => {
+                // There is no encoder here: pixels the caller decoded cannot be written back.
+                log::warn!("A decoded image cannot be written as SVG. Skipped.");
+                return;
             }
         };
 

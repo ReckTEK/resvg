@@ -12,18 +12,18 @@ const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 pub(crate) fn parse_svg_text_element<'input>(
     parent: roxmltree::Node<'_, 'input>,
     parent_id: NodeId,
-    style_sheet: &simplecss::StyleSheet,
+    style_sheet: &crate::parser::css::StyleSheet,
     doc: &mut Document<'input>,
 ) -> Result<(), Error> {
     debug_assert_eq!(parent.tag_name().name(), "text");
 
-    let space = if doc.get(parent_id).has_attribute(AId::Space) {
+    let space = if doc.get(parent_id).has_space_attribute() {
         get_xmlspace(doc, parent_id, XmlSpace::Default)
     } else {
         if let Some(node) = doc
             .get(parent_id)
             .ancestors()
-            .find(|n| n.has_attribute(AId::Space))
+            .find(|n| n.has_space_attribute())
         {
             get_xmlspace(doc, node.id, XmlSpace::Default)
         } else {
@@ -40,13 +40,14 @@ pub(crate) fn parse_svg_text_element<'input>(
 fn parse_svg_text_element_impl<'input>(
     parent: roxmltree::Node<'_, 'input>,
     parent_id: NodeId,
-    style_sheet: &simplecss::StyleSheet,
+    style_sheet: &crate::parser::css::StyleSheet,
     space: XmlSpace,
     doc: &mut Document<'input>,
 ) -> Result<(), Error> {
     for node in parent.children() {
         if node.is_text() {
             let text = trim_text(node.text().unwrap(), space);
+            let text = transform_text(text, doc.get(parent_id));
             doc.append(parent_id, NodeKind::Text(text));
             continue;
         }
@@ -70,6 +71,11 @@ fn parse_svg_text_element_impl<'input>(
             continue;
         }
 
+        // Browsers removed `tref` (SVG 2 drops it): with `modern_units` it is an unknown element and draws nothing.
+        if tag_name == EId::Tref && doc.modern_units {
+            continue;
+        }
+
         // We are converting `tref` into `tspan` to simplify later use.
         let mut is_tref = false;
         if tag_name == EId::Tref {
@@ -89,6 +95,7 @@ fn parse_svg_text_element_impl<'input>(
             if let Some(href) = link_value {
                 if let Some(text) = resolve_tref_text(node.document(), href) {
                     let text = trim_text(&text, space);
+                    let text = transform_text(text, doc.get(node_id));
                     doc.append(node_id, NodeKind::Text(text));
                 }
             }
@@ -131,10 +138,80 @@ enum XmlSpace {
 }
 
 fn get_xmlspace(doc: &Document, node_id: NodeId, default: XmlSpace) -> XmlSpace {
-    match doc.get(node_id).attribute(AId::Space) {
+    let node = doc.get(node_id);
+    // The CSS `white-space` property wins over `xml:space` on the same element.
+    match node.attribute(AId::WhiteSpace) {
+        Some("pre") | Some("pre-wrap") | Some("break-spaces") => return XmlSpace::Preserve,
+        Some("normal") | Some("nowrap") | Some("pre-line") => return XmlSpace::Default,
+        _ => {}
+    }
+    match node.attribute(AId::Space) {
         Some("preserve") => XmlSpace::Preserve,
         Some(_) => XmlSpace::Default,
         _ => default,
+    }
+}
+
+impl SvgNode<'_, '_> {
+    /// Whether `xml:space` or `white-space` is set on the element.
+    fn has_space_attribute(&self) -> bool {
+        self.has_attribute(AId::Space) || self.has_attribute(AId::WhiteSpace)
+    }
+}
+
+/// Maps a character to one character, or keeps it when the mapping would make several.
+fn map_one(c: char, upper: bool) -> char {
+    let mut upper_it = c.to_uppercase();
+    let mut lower_it = c.to_lowercase();
+    let (first, second) = if upper {
+        (upper_it.next(), upper_it.next())
+    } else {
+        (lower_it.next(), lower_it.next())
+    };
+    match (first, second) {
+        (Some(m), None) => m,
+        _ => c,
+    }
+}
+
+/// Applies `text-transform` to the text of `node`, keeping the number of characters, so the
+/// positions given per character stay on the characters they were for.
+fn transform_text(text: String, node: SvgNode) -> String {
+    let mode = match node.find_attribute::<&str>(AId::TextTransform) {
+        Some(m) if m != "none" => m,
+        _ => return text,
+    };
+
+    if mode.split_whitespace().any(|w| w == "full-width") {
+        return text
+            .chars()
+            .map(|c| match c {
+                ' ' => '\u{3000}',
+                '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+                _ => c,
+            })
+            .collect();
+    }
+
+    if mode.split_whitespace().any(|w| w == "uppercase") {
+        text.chars().map(|c| map_one(c, true)).collect()
+    } else if mode.split_whitespace().any(|w| w == "lowercase") {
+        text.chars().map(|c| map_one(c, false)).collect()
+    } else if mode.split_whitespace().any(|w| w == "capitalize") {
+        let mut start = true;
+        text.chars()
+            .map(|c| {
+                let r = if start && c.is_alphanumeric() {
+                    map_one(c, true)
+                } else {
+                    c
+                };
+                start = !c.is_alphanumeric() && c != '\'' && c != '\u{2019}';
+                r
+            })
+            .collect()
+    } else {
+        text
     }
 }
 

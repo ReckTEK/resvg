@@ -23,6 +23,7 @@ log = "0.4"
 pico-args = { version = "0.5", features = ["eq-separator"] }
 strict-num = "0.1.1"
 svgtypes = "0.16.1"
+libm = "0.2.16" # the same bits for sin, cos, atan2, pow and the rest on every target
 tiny-skia-path = "0.12.0"
 xmlwriter = { version = "0.1", optional = true }
 

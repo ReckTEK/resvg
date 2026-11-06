@@ -432,6 +432,10 @@ fn process(args: Args) -> Result<(), String> {
         font_resolver: usvg::FontResolver::default(),
         fontdb: Arc::new(fontdb),
         style_sheet,
+        prefers_dark: false,
+        modern_units: false,
+        max_nodes: None,
+        max_depth: None,
     };
 
     let input_svg = match in_svg {

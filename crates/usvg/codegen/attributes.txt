@@ -78,6 +78,7 @@ kernelMatrix
 kernelUnitLength
 kerning
 lengthAdjust
+lang
 letter-spacing
 lighting-color
 limitingConeAngle
@@ -184,6 +185,7 @@ text-indent
 text-orientation
 text-overflow
 text-rendering
+text-transform
 text-underline-position
 textLength
 transform

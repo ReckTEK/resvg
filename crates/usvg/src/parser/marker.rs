@@ -23,7 +23,18 @@ enum Segment {
     Close,
 }
 
-pub(crate) fn is_valid(node: SvgNode) -> bool {
+pub(crate) fn is_valid(node: SvgNode, modern: bool) -> bool {
+    // Browsers draw markers on `path`, `line`, `polyline` and `polygon` only, not on `rect`, `circle` and `ellipse` (which SVG 2
+    // would allow). Upstream draws them on every shape.
+    if modern
+        && !matches!(
+            node.tag_name(),
+            Some(EId::Path | EId::Line | EId::Polyline | EId::Polygon)
+        )
+    {
+        return false;
+    }
+
     // `marker-*` attributes cannot be set on shapes inside a `clipPath`.
     if node
         .ancestors()
@@ -418,7 +429,7 @@ fn calc_angle(x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32, x4: f32, y4:
     }
 
     fn vector_angle(vx: f32, vy: f32) -> f32 {
-        let rad = vy.atan2(vx);
+        let rad = libm::atan2f(vy, vx);
         if rad.is_nan() { 0.0 } else { normalize(rad) }
     }
 

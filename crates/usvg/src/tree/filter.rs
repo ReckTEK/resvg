@@ -15,6 +15,7 @@ pub struct Filter {
     pub(crate) id: NonEmptyString,
     pub(crate) rect: NonZeroRect,
     pub(crate) primitives: Vec<Primitive>,
+    pub(crate) modern: bool,
 }
 
 impl Filter {
@@ -36,6 +37,12 @@ impl Filter {
     /// A list of filter primitives.
     pub fn primitives(&self) -> &[Primitive] {
         &self.primitives
+    }
+
+    /// Whether the filter was read with `Options::modern_units`: it is then drawn the way browsers draw it where they differ
+    /// from the upstream reference pictures (the specification's box blur, for one).
+    pub fn modern(&self) -> bool {
+        self.modern
     }
 }
 
@@ -207,7 +214,7 @@ impl ColorMatrix {
 #[allow(missing_docs)]
 pub enum ColorMatrixKind {
     Matrix(Vec<f32>), // Guarantee to have 20 numbers.
-    Saturate(PositiveF32),
+    Saturate(f32),
     HueRotate(f32),
     LuminanceToAlpha,
 }
@@ -456,7 +463,7 @@ impl ConvolveMatrixData {
         rows: u32,
         data: Vec<f32>,
     ) -> Option<Self> {
-        if (columns * rows) as usize != data.len() || target_x >= columns || target_y >= rows {
+        if u64::from(columns) * u64::from(rows) != data.len() as u64 || target_x >= columns || target_y >= rows {
             return None;
         }
 
@@ -1006,6 +1013,7 @@ pub struct Turbulence {
     pub(crate) num_octaves: u32,
     pub(crate) seed: i32,
     pub(crate) stitch_tiles: bool,
+    pub(crate) sample_after_pixel: bool,
     pub(crate) kind: TurbulenceKind,
 }
 
@@ -1043,6 +1051,12 @@ impl Turbulence {
     /// `stitchTiles` in the SVG.
     pub fn stitch_tiles(&self) -> bool {
         self.stitch_tiles
+    }
+
+    /// Whether the noise of a pixel is taken at the point one device pixel further on, as browsers do (Skia rounds the pixel centre up to
+    /// the next whole point). Set with `Options::modern_units`; the upstream renderer takes it at the pixel's own corner.
+    pub fn sample_after_pixel(&self) -> bool {
+        self.sample_after_pixel
     }
 
     /// Indicates whether the filter primitive should perform a noise or turbulence function.

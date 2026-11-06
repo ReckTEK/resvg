@@ -1,7 +1,6 @@
 // Copyright 2018 the Resvg Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use std::str::FromStr;
 use std::sync::Arc;
 
 use super::converter;
@@ -100,7 +99,7 @@ fn resolve_clip_path_transform(node: SvgNode, state: &converter::State) -> Optio
         None => return Some(Transform::default()),
     };
 
-    let ts = match svgtypes::Transform::from_str(value) {
+    let ts = match super::portable::parse_transform(value) {
         Ok(v) => v,
         Err(_) => {
             log::warn!("Failed to parse {} value: '{}'.", AId::Transform, value);

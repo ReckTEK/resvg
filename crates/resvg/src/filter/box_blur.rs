@@ -11,6 +11,10 @@ use std::cmp;
 
 const STEPS: usize = 5;
 
+/// The largest deviation used: a box this wide is wider than any canvas, and a larger number (or infinity) would overflow the
+/// box sizes.
+const MAX_SIGMA: f32 = 65536.0;
+
 /// Applies a box blur.
 ///
 /// Input image pixels should have a **premultiplied alpha**.
@@ -36,6 +40,7 @@ pub fn apply(sigma_x: f64, sigma_y: f64, mut src: ImageRefMut) {
 #[inline(never)]
 fn create_box_gauss(sigma: f32) -> [i32; STEPS] {
     if sigma > 0.0 {
+        let sigma = sigma.min(MAX_SIGMA);
         let n_float = STEPS as f32;
 
         // Ideal averaging filter width

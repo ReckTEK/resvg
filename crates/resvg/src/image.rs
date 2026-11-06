@@ -3,6 +3,7 @@
 
 pub fn render(
     image: &usvg::Image,
+    cache: &crate::RenderCache,
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::PixmapMut,
 ) {
@@ -10,11 +11,12 @@ pub fn render(
         return;
     }
 
-    render_inner(image.kind(), transform, image.rendering_mode(), pixmap);
+    render_inner(image.kind(), Some(cache), transform, image.rendering_mode(), pixmap);
 }
 
 pub fn render_inner(
     image_kind: &usvg::ImageKind,
+    #[allow(unused_variables)] cache: Option<&crate::RenderCache>,
     transform: tiny_skia::Transform,
     #[allow(unused_variables)] rendering_mode: usvg::ImageRendering,
     pixmap: &mut tiny_skia::PixmapMut,
@@ -22,6 +24,13 @@ pub fn render_inner(
     match image_kind {
         usvg::ImageKind::SVG(tree) => {
             render_vector(tree, transform, pixmap);
+        }
+        usvg::ImageKind::Decoded(image) => {
+            render_decoded(image, transform, rendering_mode, pixmap);
+        }
+        #[cfg(feature = "png-images")]
+        usvg::ImageKind::PNG(data) => {
+            render_png(data, cache, transform, rendering_mode, pixmap);
         }
         #[cfg(feature = "raster-images")]
         _ => {
@@ -34,17 +43,96 @@ pub fn render_inner(
     }
 }
 
+/// Draws a PNG, decoded once: the cache keeps the pixels by the address of the shared bytes, so
+/// a glyph drawn many times, in many bands, is decoded the first time only.
+#[cfg(feature = "png-images")]
+fn render_png(
+    data: &std::sync::Arc<Vec<u8>>,
+    cache: Option<&crate::RenderCache>,
+    transform: tiny_skia::Transform,
+    rendering_mode: usvg::ImageRendering,
+    pixmap: &mut tiny_skia::PixmapMut,
+) -> Option<()> {
+    use crate::OptionLog;
+
+    let decoded = match cache {
+        Some(cache) => cache.png(data),
+        None => decode_png(data),
+    };
+    let decoded = decoded.log_none(|| log::warn!("Failed to decode a PNG image."))?;
+    draw_raster(decoded.as_ref().as_ref(), transform, rendering_mode, pixmap)
+}
+
+/// Decodes a PNG into premultiplied pixels.
+#[cfg(feature = "png-images")]
+pub(crate) fn decode_png(data: &[u8]) -> Option<std::sync::Arc<tiny_skia::Pixmap>> {
+    tiny_skia::Pixmap::decode_png(data).ok().map(std::sync::Arc::new)
+}
+
+/// Draws pixels the caller decoded, straight from the shared bytes: nothing is decoded or copied.
+fn render_decoded(
+    image: &usvg::DecodedImage,
+    transform: tiny_skia::Transform,
+    rendering_mode: usvg::ImageRendering,
+    pixmap: &mut tiny_skia::PixmapMut,
+) -> Option<()> {
+    if !image.is_valid() {
+        log::warn!("A decoded image has pixels that do not match its size.");
+        return None;
+    }
+
+    let raster = tiny_skia::PixmapRef::from_bytes(&image.pixels, image.width, image.height)?;
+    draw_raster(raster, transform, rendering_mode, pixmap)
+}
+
+/// Draws a decoded picture as a rectangle of its own size under `transform`.
+fn draw_raster(
+    raster: tiny_skia::PixmapRef<'_>,
+    transform: tiny_skia::Transform,
+    rendering_mode: usvg::ImageRendering,
+    pixmap: &mut tiny_skia::PixmapMut,
+) -> Option<()> {
+    use usvg::ImageRendering;
+
+    let rect = tiny_skia::Size::from_wh(raster.width() as f32, raster.height() as f32)?
+        .to_rect(0.0, 0.0)?;
+
+    let quality = match rendering_mode {
+        ImageRendering::OptimizeQuality => tiny_skia::FilterQuality::Bicubic,
+        ImageRendering::OptimizeSpeed => tiny_skia::FilterQuality::Nearest,
+        ImageRendering::Smooth => tiny_skia::FilterQuality::Bilinear,
+        ImageRendering::HighQuality => tiny_skia::FilterQuality::Bicubic,
+        ImageRendering::CrispEdges => tiny_skia::FilterQuality::Nearest,
+        ImageRendering::Pixelated => tiny_skia::FilterQuality::Nearest,
+    };
+
+    let pattern = tiny_skia::Pattern::new(
+        raster,
+        tiny_skia::SpreadMode::Pad,
+        quality,
+        1.0,
+        tiny_skia::Transform::default(),
+    );
+    let mut paint = tiny_skia::Paint::default();
+    paint.shader = pattern;
+
+    pixmap.fill_rect(rect, &paint, transform, None);
+
+    Some(())
+}
+
 fn render_vector(
     tree: &usvg::Tree,
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::PixmapMut,
 ) -> Option<()> {
-    let mut sub_pixmap = tiny_skia::Pixmap::new(pixmap.width(), pixmap.height()).unwrap();
-    crate::render(tree, transform, &mut sub_pixmap.as_mut());
+    let mut sub_layer = crate::render::Layer::like(pixmap)?;
+    crate::render(tree, transform, &mut sub_layer.as_mut()?);
+    let window = sub_layer.window;
     pixmap.draw_pixmap(
-        0,
-        0,
-        sub_pixmap.as_ref(),
+        window.x(),
+        window.y(),
+        sub_layer.pixmap.as_ref(),
         &tiny_skia::PixmapPaint::default(),
         tiny_skia::Transform::default(),
         None,
@@ -57,16 +145,17 @@ fn render_vector(
 mod raster_images {
     use crate::OptionLog;
     use std::io::Cursor;
-    use usvg::ImageRendering;
 
     fn decode_raster(image: &usvg::ImageKind) -> Option<tiny_skia::Pixmap> {
         match image {
-            usvg::ImageKind::SVG(_) => None,
+            usvg::ImageKind::SVG(_) | usvg::ImageKind::Decoded(_) => None,
             usvg::ImageKind::JPEG(data) => {
                 decode_jpeg(data).log_none(|| log::warn!("Failed to decode a JPEG image."))
             }
             usvg::ImageKind::PNG(data) => {
-                decode_png(data).log_none(|| log::warn!("Failed to decode a PNG image."))
+                tiny_skia::Pixmap::decode_png(data)
+                    .ok()
+                    .log_none(|| log::warn!("Failed to decode a PNG image."))
             }
             usvg::ImageKind::GIF(data) => {
                 decode_gif(data).log_none(|| log::warn!("Failed to decode a GIF image."))
@@ -75,10 +164,6 @@ mod raster_images {
                 decode_webp(data).log_none(|| log::warn!("Failed to decode a WebP image."))
             }
         }
-    }
-
-    fn decode_png(data: &[u8]) -> Option<tiny_skia::Pixmap> {
-        tiny_skia::Pixmap::decode_png(data).ok()
     }
 
     fn decode_jpeg(data: &[u8]) -> Option<tiny_skia::Pixmap> {
@@ -178,30 +263,6 @@ mod raster_images {
     ) -> Option<()> {
         let raster = decode_raster(image)?;
 
-        let rect = tiny_skia::Size::from_wh(raster.width() as f32, raster.height() as f32)?
-            .to_rect(0.0, 0.0)?;
-
-        let quality = match rendering_mode {
-            ImageRendering::OptimizeQuality => tiny_skia::FilterQuality::Bicubic,
-            ImageRendering::OptimizeSpeed => tiny_skia::FilterQuality::Nearest,
-            ImageRendering::Smooth => tiny_skia::FilterQuality::Bilinear,
-            ImageRendering::HighQuality => tiny_skia::FilterQuality::Bicubic,
-            ImageRendering::CrispEdges => tiny_skia::FilterQuality::Nearest,
-            ImageRendering::Pixelated => tiny_skia::FilterQuality::Nearest,
-        };
-
-        let pattern = tiny_skia::Pattern::new(
-            raster.as_ref(),
-            tiny_skia::SpreadMode::Pad,
-            quality,
-            1.0,
-            tiny_skia::Transform::default(),
-        );
-        let mut paint = tiny_skia::Paint::default();
-        paint.shader = pattern;
-
-        pixmap.fill_rect(rect, &paint, transform, None);
-
-        Some(())
+        super::draw_raster(raster.as_ref(), transform, rendering_mode, pixmap)
     }
 }

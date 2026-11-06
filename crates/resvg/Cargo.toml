@@ -22,7 +22,8 @@ log = "0.4"
 pico-args = { version = "0.5", features = ["eq-separator"] }
 rgb = "0.8"
 svgtypes = "0.16.1"
-tiny-skia = "0.12.0"
+libm = "0.2.16" # the same bits for sin, cos, pow and hypot on every target
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
 usvg = { path = "../usvg", version = "0.49.0", default-features = false }
 zune-jpeg = { version = "0.5.9", optional = true }
 
@@ -44,4 +45,7 @@ memmap-fonts = ["usvg/memmap-fonts"]
 # Enables decoding and rendering of raster images.
 # When disabled, `image` elements with SVG data will still be rendered.
 # Adds around 200KiB to your binary.
-raster-images = ["gif", "image-webp", "dep:zune-jpeg"]
+raster-images = ["png-images", "gif", "image-webp", "dep:zune-jpeg"]
+# Enables drawing of PNG images alone (colour bitmap glyphs of CBDT and sbix fonts arrive as PNG), without the JPEG, GIF
+# and WebP decoders. A decoded PNG is kept in the `RenderCache`, so a picture drawn many times is decoded once.
+png-images = ["tiny-skia/png-format"]

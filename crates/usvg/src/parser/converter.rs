@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::str::FromStr;
 use std::sync::Arc;
 
 #[cfg(feature = "text")]
@@ -337,7 +336,7 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
             None => return true,
         };
 
-        let ts = match svgtypes::Transform::from_str(attr) {
+        let ts = match super::portable::parse_transform(attr) {
             Ok(v) => v,
             Err(_) => return true,
         };
@@ -379,7 +378,18 @@ impl SvgColorExt for svgtypes::Color {
 ///
 /// - If `Document` doesn't have an SVG node - returns an empty tree.
 /// - If `Document` doesn't have a valid size - returns `Error::InvalidSize`.
-pub(crate) fn convert_doc(svg_doc: &svgtree::Document, opt: &Options) -> Result<Tree, Error> {
+#[cfg(feature = "text")]
+pub(crate) type FontTable = Option<Arc<fontdb::Database>>;
+#[cfg(not(feature = "text"))]
+pub(crate) type FontTable = ();
+
+pub(crate) fn convert_doc(
+    svg_doc: &svgtree::Document,
+    opt: &Options,
+    table: FontTable,
+) -> Result<Tree, Error> {
+    #[cfg(not(feature = "text"))]
+    let () = table;
     let svg = svg_doc.root_element();
     let (size, restore_viewbox) = resolve_svg_size(&svg, opt);
     let size = size?;
@@ -408,7 +418,7 @@ pub(crate) fn convert_doc(svg_doc: &svgtree::Document, opt: &Options) -> Result<
         masks: Vec::new(),
         filters: Vec::new(),
         #[cfg(feature = "text")]
-        fontdb: opt.fontdb.clone(),
+        fontdb: table.unwrap_or_else(|| opt.fontdb.clone()),
     };
 
     if !svg.is_visible_element(opt) {
@@ -833,6 +843,7 @@ pub(crate) fn convert_group(
 
     let abs_transform = parent.abs_transform.pre_concat(transform);
     let dummy = Rect::from_xywh(0.0, 0.0, 0.0, 0.0).unwrap();
+    let mut transform = transform;
     let mut g = Group {
         id,
         transform,
@@ -852,7 +863,43 @@ pub(crate) fn convert_group(
         abs_layer_bounding_box: NonZeroRect::from_xywh(0.0, 0.0, 1.0, 1.0).unwrap(),
         children: Vec::new(),
     };
-    collect_children(cache, &mut g);
+    // `transform-box`: with the box of the element's own shape (`fill-box`, `stroke-box`) the
+    // origin of the transform is known only once the children are. Convert them once to measure,
+    // then again under the final transform. Nested boxes would double the work at each level, so
+    // past `MAX_BOX_DEPTH` levels the box is the view box.
+    let box_kind = if is_root_svg {
+        TransformBox::ViewBox
+    } else {
+        TransformBox::of(node)
+    };
+    let measure = box_kind != TransformBox::ViewBox
+        && (node.has_attribute(AId::Transform) || node.has_attribute(AId::TransformOrigin))
+        && BOX_DEPTH.with(|d| d.get()) < MAX_BOX_DEPTH;
+
+    if measure {
+        BOX_DEPTH.with(|d| d.set(d.get() + 1));
+        collect_children(cache, &mut g);
+        let bbox = match box_kind {
+            TransformBox::StrokeBox => {
+                g.calculate_bounding_boxes();
+                Some(g.stroke_bounding_box)
+            }
+            _ => g.calculate_object_bbox().map(|r| r.to_rect()),
+        };
+        if let Some(bbox) = bbox {
+            let new_transform = node.resolve_transform_in(AId::Transform, state, Some(bbox));
+            if new_transform != transform {
+                transform = new_transform;
+                g.transform = transform;
+                g.abs_transform = parent.abs_transform.pre_concat(transform);
+                g.children.clear();
+                collect_children(cache, &mut g);
+            }
+        }
+        BOX_DEPTH.with(|d| d.set(d.get() - 1));
+    } else {
+        collect_children(cache, &mut g);
+    }
 
     // We need to know group's bounding box before converting
     // clipPaths, masks and filters.
@@ -862,10 +909,25 @@ pub(crate) fn convert_group(
     // But `clip-path` can.
 
     let mut clip_path = None;
-    if let Some(link) = node.attribute::<SvgNode>(AId::ClipPath) {
-        clip_path = super::clippath::convert(link, state, object_bbox, cache);
-        if clip_path.is_none() {
-            return None;
+    // CSS basic shapes in `clip-path` (`circle()`, `inset()`, ...), only with `modern_units`.
+    let mut basic = super::basic_shape::Shape::NotShape;
+    if state.opt.modern_units {
+        if let Some(value) = node.attribute::<&str>(AId::ClipPath) {
+            if super::basic_shape::is_shape(value) {
+                basic = super::basic_shape::convert(value, node, state, &mut g, cache);
+            }
+        }
+    }
+    match basic {
+        super::basic_shape::Shape::Clip(c) => clip_path = Some(c),
+        super::basic_shape::Shape::Empty => return None,
+        super::basic_shape::Shape::NotShape => {
+            if let Some(link) = node.attribute::<SvgNode>(AId::ClipPath) {
+                clip_path = super::clippath::convert(link, state, object_bbox, cache);
+                if clip_path.is_none() {
+                    return None;
+                }
+            }
         }
     }
 
@@ -948,6 +1010,9 @@ fn convert_path(
     let has_bbox = tiny_skia_path.bounds().width() > 0.0 && tiny_skia_path.bounds().height() > 0.0;
     let mut fill = super::style::resolve_fill(node, has_bbox, state, cache);
     let mut stroke = super::style::resolve_stroke(node, has_bbox, state, cache);
+    if let Some(stroke) = stroke.as_mut() {
+        adjust_stroke(node, &tiny_skia_path, parent.abs_transform, stroke);
+    }
     let visibility: Visibility = node.find_attribute(AId::Visibility).unwrap_or_default();
     let mut visible = visibility == Visibility::Visible;
     let rendering_mode: ShapeRendering = node
@@ -1001,7 +1066,7 @@ fn convert_path(
     }
 
     let mut marker = None;
-    if marker::is_valid(node) && visibility == Visibility::Visible {
+    if marker::is_valid(node, state.opt.modern_units) && visibility == Visibility::Visible {
         let mut marker_group = Group {
             abs_transform: parent.abs_transform,
             ..Group::empty()
@@ -1077,6 +1142,118 @@ fn convert_path(
     }
 }
 
+/// The thread-local depth of boxed `transform-box` conversions in progress.
+const MAX_BOX_DEPTH: u32 = 4;
+
+std::thread_local! {
+    static BOX_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The reference box of `transform-origin`.
+#[derive(Clone, Copy, PartialEq)]
+enum TransformBox {
+    ViewBox,
+    FillBox,
+    StrokeBox,
+}
+
+impl TransformBox {
+    fn of(node: SvgNode) -> TransformBox {
+        match node.attribute::<&str>(AId::TransformBox) {
+            Some("fill-box") | Some("content-box") => TransformBox::FillBox,
+            Some("stroke-box") | Some("border-box") => TransformBox::StrokeBox,
+            _ => TransformBox::ViewBox,
+        }
+    }
+}
+
+/// `pathLength` and `vector-effect: non-scaling-stroke`, which change the stroke's lengths.
+///
+/// With `pathLength` the dashes are in units of the declared length, so they are scaled to the
+/// real one. With `non-scaling-stroke` the width and the dashes keep their size in the viewport
+/// whatever the transform of the element: they are divided by its scale. The scale of a transform
+/// that is not uniform is the square root of its determinant.
+fn adjust_stroke(
+    node: SvgNode,
+    path: &tiny_skia_path::Path,
+    abs_transform: Transform,
+    stroke: &mut Stroke,
+) {
+    let mut dash_scale = 1.0f32;
+
+    if let Some(declared) = node.attribute::<f32>(AId::PathLength) {
+        if declared > 0.0 && declared.is_finite() && stroke.dasharray.is_some() {
+            let actual = path_length(path);
+            if actual > 0.0 && actual.is_finite() {
+                dash_scale *= actual / declared;
+            }
+        }
+    }
+
+    let non_scaling = node
+        .attribute::<&str>(AId::VectorEffect)
+        .map(|v| v.split_whitespace().any(|w| w == "non-scaling-stroke"))
+        .unwrap_or(false);
+    if non_scaling {
+        let det = (abs_transform.sx * abs_transform.sy - abs_transform.kx * abs_transform.ky).abs();
+        let k = det.sqrt();
+        if k.is_finite() && k > 0.0 {
+            if let Some(w) = crate::StrokeWidth::new(stroke.width.get() / k) {
+                stroke.width = w;
+            }
+            dash_scale /= k;
+        }
+    }
+
+    if dash_scale != 1.0 {
+        if let Some(dashes) = stroke.dasharray.as_mut() {
+            for d in dashes.iter_mut() {
+                *d *= dash_scale;
+            }
+            stroke.dashoffset *= dash_scale;
+        }
+    }
+}
+
+/// The length of the outline of a path.
+fn path_length(path: &tiny_skia_path::Path) -> f32 {
+    use kurbo::ParamCurveArclen;
+    use tiny_skia_path::PathSegment;
+
+    let p = |p: tiny_skia_path::Point| kurbo::Point::new(p.x as f64, p.y as f64);
+    let mut total = 0.0f64;
+    let mut start = kurbo::Point::ZERO;
+    let mut last = kurbo::Point::ZERO;
+    for segment in path.segments() {
+        match segment {
+            PathSegment::MoveTo(to) => {
+                start = p(to);
+                last = start;
+            }
+            PathSegment::LineTo(to) => {
+                let to = p(to);
+                total += libm::hypot(to.x - last.x, to.y - last.y);
+                last = to;
+            }
+            PathSegment::QuadTo(c, to) => {
+                let to = p(to);
+                total += kurbo::QuadBez::new(last, p(c), to).arclen(1e-3);
+                last = to;
+            }
+            PathSegment::CubicTo(c1, c2, to) => {
+                let to = p(to);
+                total += kurbo::CubicBez::new(last, p(c1), p(c2), to).arclen(1e-3);
+                last = to;
+            }
+            PathSegment::Close => {
+                total += libm::hypot(start.x - last.x, start.y - last.y);
+                last = start;
+            }
+        }
+    }
+    total as f32
+}
+
 fn append_single_paint_path(paint_order_kind: PaintOrderKind, path: &Path, parent: &mut Group) {
     match paint_order_kind {
         PaintOrderKind::Fill => {
@@ -1111,6 +1288,17 @@ pub fn svg_paint_order_to_usvg(order: svgtypes::PaintOrder) -> PaintOrder {
 
 impl SvgNode<'_, '_> {
     pub(crate) fn resolve_transform(&self, transform_aid: AId, state: &State) -> Transform {
+        self.resolve_transform_in(transform_aid, state, None)
+    }
+
+    /// The transform with its origin resolved in `bbox` (the element's own box) or, with `None`,
+    /// in the view box.
+    pub(crate) fn resolve_transform_in(
+        &self,
+        transform_aid: AId,
+        state: &State,
+        bbox: Option<Rect>,
+    ) -> Transform {
         let mut transform: Transform = self.attribute(transform_aid).unwrap_or_default();
         let transform_origin = self
             .attribute::<TransformOrigin>(AId::TransformOrigin)
@@ -1126,6 +1314,27 @@ impl SvgNode<'_, '_> {
                     None
                 }
             });
+
+        if let Some(bbox) = bbox {
+            // The origin counts from the corner of the box, and its percentages are of the box.
+            let (x_offset, y_offset) = match transform_origin {
+                Some(o) => (o.x_offset, o.y_offset),
+                None => (Length::zero(), Length::zero()),
+            };
+            let resolve = |len: Length, size: f32, aid: AId| {
+                if len.unit == Unit::Percent {
+                    len.number as f32 * size / 100.0
+                } else {
+                    convert_length(len, *self, aid, Units::UserSpaceOnUse, state)
+                }
+            };
+            let dx = bbox.x() + resolve(x_offset, bbox.width(), AId::Width);
+            let dy = bbox.y() + resolve(y_offset, bbox.height(), AId::Height);
+            return Transform::default()
+                .pre_translate(dx, dy)
+                .pre_concat(transform)
+                .pre_translate(-dx, -dy);
+        }
 
         if let Some(transform_origin) = transform_origin {
             let dx = convert_length(

@@ -863,7 +863,7 @@ fn collect_normals(
                 let pos = curve.eval(offset);
                 let d = curve.deriv().eval(offset);
                 let d = kurbo::Vec2::new(-d.y, d.x); // tangent
-                let angle = d.atan2().to_degrees() - 90.0;
+                let angle = libm::atan2(d.y, d.x).to_degrees() - 90.0;
 
                 normals.push(Some(PathNormal {
                     x: pos.x as f32,
@@ -948,6 +948,7 @@ fn process_chunk(
             font,
             span.small_caps,
             span.apply_kerning,
+            &span.features,
             &span.font.variations,
             span.font_size.get(),
             span.font_optical_sizing,
@@ -1361,6 +1362,7 @@ pub(crate) fn shape_text(
     font: Arc<ResolvedFont>,
     small_caps: bool,
     apply_kerning: bool,
+    extra_features: &[([u8; 4], u32)],
     variations: &[crate::FontVariation],
     font_size: f32,
     font_optical_sizing: crate::FontOpticalSizing,
@@ -1372,6 +1374,7 @@ pub(crate) fn shape_text(
         font.clone(),
         small_caps,
         apply_kerning,
+        extra_features,
         variations,
         font_size,
         font_optical_sizing,
@@ -1406,6 +1409,7 @@ pub(crate) fn shape_text(
                 fallback_font.clone(),
                 small_caps,
                 apply_kerning,
+                extra_features,
                 variations,
                 font_size,
                 font_optical_sizing,
@@ -1466,6 +1470,7 @@ fn shape_text_with_font(
     font: Arc<ResolvedFont>,
     small_caps: bool,
     apply_kerning: bool,
+    extra_features: &[([u8; 4], u32)],
     variations: &[crate::FontVariation],
     font_size: f32,
     font_optical_sizing: crate::FontOpticalSizing,
@@ -1521,6 +1526,9 @@ fn shape_text_with_font(
         }
         if !apply_kerning {
             features.push(Feature::new(Tag::new(b"kern"), 0, ..));
+        }
+        for (tag, value) in extra_features {
+            features.push(Feature::new(Tag::new(tag), *value, ..));
         }
 
         let (levels, runs) = bidi_info.visual_runs(paragraph, line);

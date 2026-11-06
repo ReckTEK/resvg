@@ -16,6 +16,7 @@ mod displacement_map;
 mod iir_blur;
 mod lighting;
 mod morphology;
+mod spec_blur;
 mod turbulence;
 
 // TODO: apply single primitive filters in-place
@@ -393,7 +394,8 @@ fn apply_inner(
             .ok_or(Error::InvalidRegion)?;
 
         // `feOffset` inherits its region from the input.
-        if let usvg::filter::Kind::Offset(fe) = primitive.kind() {
+        // (With `modern`, usvg has already given the primitive the subregion of its input, unless the element says otherwise.)
+        if let (false, usvg::filter::Kind::Offset(fe)) = (filter.modern(), primitive.kind()) {
             if let usvg::filter::Input::Reference(name) = fe.input() {
                 if let Some(res) = results.iter().rev().find(|v| v.name == *name) {
                     subregion = res.image.region;
@@ -411,12 +413,12 @@ fn apply_inner(
             }
             usvg::filter::Kind::DropShadow(fe) => {
                 let input = get_input(fe.input(), region, source, &results)?;
-                apply_drop_shadow(fe, cs, ts, input)
+                apply_drop_shadow(fe, cs, ts, input, filter.modern())
             }
             usvg::filter::Kind::Flood(fe) => apply_flood(fe, region),
             usvg::filter::Kind::GaussianBlur(fe) => {
                 let input = get_input(fe.input(), region, source, &results)?;
-                apply_blur(fe, cs, ts, input)
+                apply_blur(fe, cs, ts, input, filter.modern())
             }
             usvg::filter::Kind::Offset(fe) => {
                 let input = get_input(fe.input(), region, source, &results)?;
@@ -469,7 +471,9 @@ fn apply_inner(
             // Clip result.
 
             // TODO: explain
-            let subregion2 = if let usvg::filter::Kind::Offset(..) = primitive.kind() {
+            let subregion2 = if let (false, usvg::filter::Kind::Offset(..)) =
+                (filter.modern(), primitive.kind())
+            {
                 // We do not support clipping on feOffset.
                 region.translate_to(0, 0)
             } else {
@@ -594,6 +598,7 @@ fn apply_drop_shadow(
     cs: usvg::filter::ColorInterpolation,
     ts: usvg::Transform,
     input: Image,
+    modern: bool,
 ) -> Result<Image, Error> {
     let (dx, dy) = match scale_coordinates(fe.dx(), fe.dy(), ts) {
         Some(v) => v,
@@ -607,7 +612,9 @@ fn apply_drop_shadow(
     if let Some((std_dx, std_dy, use_box_blur)) =
         resolve_std_dev(fe.std_dev_x().get(), fe.std_dev_y().get(), ts)
     {
-        if use_box_blur {
+        if modern {
+            spec_blur::apply(std_dx, std_dy, shadow_pixmap.as_image_ref_mut());
+        } else if use_box_blur {
             box_blur::apply(std_dx, std_dy, shadow_pixmap.as_image_ref_mut());
         } else {
             iir_blur::apply(std_dx, std_dy, shadow_pixmap.as_image_ref_mut());
@@ -658,6 +665,7 @@ fn apply_blur(
     cs: usvg::filter::ColorInterpolation,
     ts: usvg::Transform,
     input: Image,
+    modern: bool,
 ) -> Result<Image, Error> {
     let (std_dx, std_dy, use_box_blur) =
         match resolve_std_dev(fe.std_dev_x().get(), fe.std_dev_y().get(), ts) {
@@ -667,7 +675,9 @@ fn apply_blur(
 
     let mut pixmap = input.into_color_space(cs)?.take()?;
 
-    if use_box_blur {
+    if modern {
+        spec_blur::apply(std_dx, std_dy, pixmap.as_image_ref_mut());
+    } else if use_box_blur {
         box_blur::apply(std_dx, std_dy, pixmap.as_image_ref_mut());
     } else {
         iir_blur::apply(std_dx, std_dy, pixmap.as_image_ref_mut());
@@ -888,9 +898,12 @@ fn apply_image(
         subregion.y() as f32,
     );
 
-    let ctx = crate::render::Context {
-        max_bbox: tiny_skia::IntRect::from_xywh(0, 0, region.width(), region.height()).unwrap(),
-    };
+    let cache = crate::render::RenderCache::default();
+    let ctx = crate::render::Context::new(
+        tiny_skia::IntRect::from_xywh(0, 0, region.width(), region.height()).unwrap(),
+        u64::MAX,
+        &cache,
+    );
 
     crate::render::render_nodes(fe.root(), &ctx, transform, &mut pixmap.as_mut());
 
@@ -1020,6 +1033,7 @@ fn apply_turbulence(
         fe.num_octaves(),
         fe.seed(),
         fe.stitch_tiles(),
+        fe.sample_after_pixel(),
         fe.kind() == usvg::filter::TurbulenceKind::FractalNoise,
         pixmap.as_image_ref_mut(),
     );

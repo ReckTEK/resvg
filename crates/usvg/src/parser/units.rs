@@ -20,7 +20,7 @@ pub(crate) fn convert_length(
     match length.unit {
         Unit::None | Unit::Px => n,
         Unit::Em => n * resolve_font_size(node, state),
-        Unit::Ex => n * resolve_font_size(node, state) / 2.0,
+        Unit::Ex => n * resolve_font_size(node, state) * node.document().ex_ratio(),
         Unit::In => n * dpi,
         Unit::Cm => n * dpi / 2.54,
         Unit::Mm => n * dpi / 25.4,
@@ -103,7 +103,7 @@ pub(crate) fn resolve_font_size(node: SvgNode, state: &converter::State) -> f32 
             font_size = match length.unit {
                 Unit::None | Unit::Px => n,
                 Unit::Em => n * font_size,
-                Unit::Ex => n * font_size / 2.0,
+                Unit::Ex => n * font_size * node.document().ex_ratio(),
                 Unit::In => n * dpi,
                 Unit::Cm => n * dpi / 2.54,
                 Unit::Mm => n * dpi / 25.4,

@@ -25,9 +25,20 @@ pub struct Document<'input> {
     nodes: Vec<NodeData>,
     attrs: Vec<Attribute<'input>>,
     links: HashMap<String, NodeId>,
+    max_nodes: u32,
+    max_depth: u32,
+    /// `Options::modern_units`: whether the SVG 2 and CSS features of the fork are read.
+    modern_units: bool,
+    /// The size of `ex` in font sizes: half, or the x-height of the root font with `modern_units`.
+    ex_ratio: f32,
 }
 
 impl<'input> Document<'input> {
+    /// The size of `ex` in font sizes.
+    pub(crate) fn ex_ratio(&self) -> f32 {
+        self.ex_ratio
+    }
+
     /// Returns the root node.
     #[inline]
     pub fn root<'a>(&'a self) -> SvgNode<'a, 'input> {
@@ -683,6 +694,27 @@ impl EId {
 }
 
 impl AId {
+    /// Whether only `Options::modern_units` reads this attribute. Without it, it is dropped while
+    /// parsing, so the tree stays what upstream builds.
+    pub(crate) fn is_modern(&self) -> bool {
+        matches!(
+            self,
+            AId::Side
+                | AId::Path
+                | AId::PathLength
+                | AId::VectorEffect
+                | AId::TransformBox
+                | AId::WhiteSpace
+                | AId::TextTransform
+                | AId::FontFeatureSettings
+                | AId::FontVariantCaps
+                | AId::FontVariantEastAsian
+                | AId::FontVariantLigatures
+                | AId::FontVariantNumeric
+                | AId::FontVariantPosition
+        )
+    }
+
     fn is_presentation(&self) -> bool {
         matches!(
             self,
@@ -712,8 +744,15 @@ impl AId {
                 | AId::FontStretch
                 | AId::FontStyle
                 | AId::FontVariant
+                | AId::FontVariantCaps
+                | AId::FontVariantEastAsian
+                | AId::FontVariantLigatures
+                | AId::FontVariantNumeric
+                | AId::FontVariantPosition
+                | AId::FontFeatureSettings
                 | AId::FontWeight
                 | AId::FontVariationSettings
+                | AId::TransformBox
                 | AId::GlyphOrientationHorizontal
                 | AId::GlyphOrientationVertical
                 | AId::ImageRendering
@@ -744,6 +783,7 @@ impl AId {
                 | AId::TextDecoration
                 | AId::TextOverflow
                 | AId::TextRendering
+                | AId::TextTransform
                 | AId::Transform
                 | AId::TransformOrigin
                 | AId::UnicodeBidi
@@ -813,6 +853,7 @@ impl AId {
                 | AId::TextAnchor
                 | AId::TextDecoration
                 | AId::TextRendering
+                | AId::TextTransform
                 | AId::Visibility
                 | AId::WordSpacing
                 | AId::WritingMode
@@ -839,6 +880,8 @@ fn is_non_inheritable(id: AId) -> bool {
             | AId::TextDecoration
             | AId::Transform
             | AId::TransformOrigin
+            | AId::TransformBox
+            | AId::VectorEffect
     )
 }
 
@@ -885,7 +928,7 @@ impl<'a, 'input: 'a> FromValue<'a, 'input> for Opacity {
 
 impl<'a, 'input: 'a> FromValue<'a, 'input> for Transform {
     fn parse(_: SvgNode, _: AId, value: &str) -> Option<Self> {
-        let ts = match svgtypes::Transform::from_str(value) {
+        let ts = match crate::parser::portable::parse_transform(value) {
             Ok(v) => v,
             Err(_) => return None,
         };

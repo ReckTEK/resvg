@@ -75,6 +75,7 @@ pub(crate) fn convert(
             kind: MaskType::Luminance,
             mask: None,
             root: Group::empty(),
+            linear_rgb: false,
         });
         cache.masks.insert(id_copy, mask.clone());
         return Some(mask);
@@ -103,6 +104,8 @@ pub(crate) fn convert(
         kind,
         mask,
         root: Group::empty(),
+        linear_rgb: state.opt.modern_units
+            && node.find_attribute::<&str>(AId::ColorInterpolation) == Some("linearRGB"),
     };
 
     // To emulate content `objectBoundingBox` units we have to put

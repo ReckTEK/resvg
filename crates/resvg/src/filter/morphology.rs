@@ -18,48 +18,43 @@ pub fn apply(operator: MorphologyOperator, rx: f32, ry: f32, src: ImageRefMut) {
     let rx = (rx.round() as u32).min(width_max);
     let ry = (ry.round() as u32).min(height_max);
 
-    let mut buf = vec![RGBA8::default(); src.data.len()];
-    let mut buf = ImageRefMut::new(src.width, src.height, &mut buf);
-    let mut x: u32 = 0;
-    let mut y: u32 = 0;
-    for _ in src.data.iter() {
-        let mut new_p = RGBA8::default();
-        if operator == MorphologyOperator::Erode {
-            new_p.r = 255;
-            new_p.g = 255;
-            new_p.b = 255;
-            new_p.a = 255;
+    // The window is a rectangle and the minimum (or maximum) of a rectangle is the minimum of the minimums of its rows, so
+    // the two directions go one after the other: a row pass then a column pass, which costs a radius per pixel, not a
+    // radius squared, and gives the same bytes.
+    let erode = operator == MorphologyOperator::Erode;
+    let pick = |a: RGBA8, b: RGBA8| {
+        if erode {
+            RGBA8::new(a.r.min(b.r), a.g.min(b.g), a.b.min(b.b), a.a.min(b.a))
+        } else {
+            RGBA8::new(a.r.max(b.r), a.g.max(b.g), a.b.max(b.b), a.a.max(b.a))
         }
+    };
+    let start = if erode {
+        RGBA8::new(255, 255, 255, 255)
+    } else {
+        RGBA8::default()
+    };
 
-        let x_range = x.saturating_sub(rx)..=(x + rx).min(width_max);
-        let y_range = y.saturating_sub(ry)..=(y + ry).min(height_max);
-
-        for ty in y_range {
-            for tx in x_range.clone() {
-                let p = src.pixel_at(tx, ty);
-                if operator == MorphologyOperator::Erode {
-                    new_p.r = p.r.min(new_p.r);
-                    new_p.g = p.g.min(new_p.g);
-                    new_p.b = p.b.min(new_p.b);
-                    new_p.a = p.a.min(new_p.a);
-                } else {
-                    new_p.r = p.r.max(new_p.r);
-                    new_p.g = p.g.max(new_p.g);
-                    new_p.b = p.b.max(new_p.b);
-                    new_p.a = p.a.max(new_p.a);
-                }
+    let (width, height) = (src.width as usize, src.height as usize);
+    let (rx, ry) = (rx as usize, ry as usize);
+    let mut rows = vec![RGBA8::default(); src.data.len()];
+    for y in 0..height {
+        let row = &src.data[y * width..(y + 1) * width];
+        for x in 0..width {
+            let mut p = start;
+            for tx in x.saturating_sub(rx)..=(x + rx).min(width - 1) {
+                p = pick(p, row[tx]);
             }
-        }
-
-        *buf.pixel_at_mut(x, y) = new_p;
-
-        x += 1;
-        if x == src.width {
-            x = 0;
-            y += 1;
+            rows[y * width + x] = p;
         }
     }
-
-    // Do not use `mem::swap` because `data` referenced via FFI.
-    src.data.copy_from_slice(buf.data);
+    for y in 0..height {
+        for x in 0..width {
+            let mut p = start;
+            for ty in y.saturating_sub(ry)..=(y + ry).min(height - 1) {
+                p = pick(p, rows[ty * width + x]);
+            }
+            src.data[y * width + x] = p;
+        }
+    }
 }
