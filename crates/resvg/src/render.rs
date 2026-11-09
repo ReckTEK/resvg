@@ -44,6 +44,28 @@ pub struct PatternTile {
 /// it may cover.
 type PatternKey = (usize, u32, u32, [i32; 4]);
 
+/// How many bytes each part of a [`RenderCache`] may keep. Past a budget the least recently used entries (for outlines, the
+/// least recently used resolution scale) are dropped, which is only slower.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheBudgets {
+    /// Stroke outlines.
+    pub outlines: usize,
+    /// Pictures decoded from embedded PNG data.
+    pub pngs: usize,
+    /// Pattern tiles.
+    pub patterns: usize,
+}
+
+impl Default for CacheBudgets {
+    fn default() -> Self {
+        CacheBudgets {
+            outlines: 16 << 20,
+            pngs: 32 << 20,
+            patterns: 32 << 20,
+        }
+    }
+}
+
 /// Pattern tiles kept between draws, so a pattern shared by many paths, or drawn again by the
 /// next band or the next call, is drawn into its tile once. A tile is the same pixels every
 /// time it is built, so using one changes nothing.
@@ -52,18 +74,32 @@ type PatternKey = (usize, u32, u32, [i32; 4]);
 /// tree they are in.
 #[derive(Default)]
 pub struct RenderCache {
-    patterns: Mutex<HashMap<PatternKey, Arc<PatternTile>>>,
+    budgets: CacheBudgets,
+    patterns: Mutex<PatternStore>,
     outlines: OutlineShards,
     #[cfg(feature = "png-images")]
-    pngs: PngCache,
+    pngs: Mutex<PngStore>,
+}
+
+/// Pattern tiles with the order they were last used in, and the bytes they hold.
+#[derive(Default)]
+struct PatternStore {
+    map: HashMap<PatternKey, (Arc<PatternTile>, u64)>,
+    bytes: usize,
+    tick: u64,
+}
+
+fn tile_bytes(tile: &PatternTile) -> usize {
+    tile.pixmap.data().len() + 64
 }
 
 /// PNG pictures decoded once, by the address of the bytes they came from.
 #[cfg(feature = "png-images")]
 #[derive(Default)]
-struct PngCache {
-    map: Mutex<HashMap<usize, PngEntry>>,
-    bytes: std::sync::atomic::AtomicUsize,
+struct PngStore {
+    map: HashMap<usize, PngEntry>,
+    bytes: usize,
+    tick: u64,
 }
 
 /// A decoded picture, or `None` where the bytes did not decode, with the bytes held so their address is never reused.
@@ -71,26 +107,41 @@ struct PngCache {
 struct PngEntry {
     _source: Arc<Vec<u8>>,
     pixmap: Option<Arc<tiny_skia::Pixmap>>,
+    size: usize,
+    used: u64,
 }
-
-/// The most bytes of decoded pictures kept; past it all of them are dropped, which is only slower.
-#[cfg(feature = "png-images")]
-const PNG_BUDGET: usize = 128 << 20;
 
 /// A stroke outline depends on the path (with its stroke and dashes) and on the resolution scale it is made for.
 type OutlineKey = (usize, u32);
 
 /// Stroke outlines, in shards so threads drawing different paths do not wait for one another.
-#[derive(Default)]
 struct OutlineShards {
     shards: [Mutex<HashMap<OutlineKey, Arc<tiny_skia::Path>>>; OUTLINE_SHARDS],
-    bytes: std::sync::atomic::AtomicUsize,
+    /// Per resolution scale: when it was last used and the bytes its outlines hold.
+    scales: Mutex<HashMap<u32, ScaleUse>>,
+    ticks: std::sync::atomic::AtomicU64,
+    /// The scale used last, so the common draw (one scale, many hits) does not touch `scales`.
+    last_scale: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct ScaleUse {
+    used: u64,
+    bytes: usize,
+}
+
+impl Default for OutlineShards {
+    fn default() -> Self {
+        OutlineShards {
+            shards: Default::default(),
+            scales: Mutex::default(),
+            ticks: std::sync::atomic::AtomicU64::new(0),
+            last_scale: std::sync::atomic::AtomicU64::new(u64::MAX),
+        }
+    }
 }
 
 const OUTLINE_SHARDS: usize = 16;
-
-/// The most bytes of outlines kept; past it all of them are dropped, which is only slower.
-const OUTLINE_BUDGET: usize = 64 << 20;
 
 impl std::fmt::Debug for RenderCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -99,44 +150,135 @@ impl std::fmt::Debug for RenderCache {
 }
 
 impl RenderCache {
-    /// The most tiles kept; past it the oldest are all dropped, which is only slower.
+    /// The most tiles kept; past it the least recently used are dropped, which is only slower.
     const MAX_TILES: usize = 256;
 
+    /// A cache with its own byte budgets in place of the defaults.
+    pub fn with_budgets(budgets: CacheBudgets) -> Self {
+        RenderCache {
+            budgets,
+            ..RenderCache::default()
+        }
+    }
+
+    /// The bytes held now: outlines, decoded pictures and pattern tiles, in that order.
+    pub fn held_bytes(&self) -> (usize, usize, usize) {
+        let outlines = self
+            .outlines
+            .scales
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|s| s.bytes)
+            .sum();
+        #[cfg(feature = "png-images")]
+        let pngs = self.pngs.lock().unwrap_or_else(|e| e.into_inner()).bytes;
+        #[cfg(not(feature = "png-images"))]
+        let pngs = 0;
+        let patterns = self.patterns.lock().unwrap_or_else(|e| e.into_inner()).bytes;
+        (outlines, pngs, patterns)
+    }
+
+    /// Drops everything kept. The next draw rebuilds what it needs, so this only costs time.
+    pub fn trim(&self) {
+        self.clear_outlines();
+        #[cfg(feature = "png-images")]
+        {
+            let mut pngs = self.pngs.lock().unwrap_or_else(|e| e.into_inner());
+            pngs.map.clear();
+            pngs.bytes = 0;
+        }
+        let mut patterns = self.patterns.lock().unwrap_or_else(|e| e.into_inner());
+        patterns.map.clear();
+        patterns.bytes = 0;
+    }
+
+    fn clear_outlines(&self) {
+        for shard in &self.outlines.shards {
+            shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        self.outlines.scales.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.outlines
+            .last_scale
+            .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn pattern(&self, key: PatternKey) -> Option<Arc<PatternTile>> {
-        let map = self.patterns.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&key).cloned()
+        let mut store = self.patterns.lock().unwrap_or_else(|e| e.into_inner());
+        store.tick += 1;
+        let tick = store.tick;
+        let entry = store.map.get_mut(&key)?;
+        entry.1 = tick;
+        Some(entry.0.clone())
     }
 
     /// The outline of a stroked (and dashed) path made earlier at this resolution scale.
     pub(crate) fn outline(&self, key: OutlineKey) -> Option<Arc<tiny_skia::Path>> {
         let shard = &self.outlines.shards[outline_shard(key)];
-        shard.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()
+        let found = shard.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        if found.is_some() {
+            self.touch_scale(key.1);
+        }
+        found
+    }
+
+    /// Marks a resolution scale as the most recently used.
+    fn touch_scale(&self, scale: u32) {
+        use std::sync::atomic::Ordering;
+        if self.outlines.last_scale.load(Ordering::Relaxed) == u64::from(scale) {
+            return;
+        }
+        let tick = self.outlines.ticks.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut scales = self.outlines.scales.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = scales.get_mut(&scale) {
+            entry.used = tick;
+        }
+        self.outlines.last_scale.store(u64::from(scale), Ordering::Relaxed);
     }
 
     /// The pixels of a PNG, decoded the first time and kept. `None` where it does not decode.
     #[cfg(feature = "png-images")]
     pub(crate) fn png(&self, data: &Arc<Vec<u8>>) -> Option<Arc<tiny_skia::Pixmap>> {
-        use std::sync::atomic::Ordering;
         let key = Arc::as_ptr(data) as usize;
-        if let Some(entry) = self.pngs.map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return entry.pixmap.clone();
+        {
+            let mut store = self.pngs.lock().unwrap_or_else(|e| e.into_inner());
+            store.tick += 1;
+            let tick = store.tick;
+            if let Some(entry) = store.map.get_mut(&key) {
+                entry.used = tick;
+                return entry.pixmap.clone();
+            }
         }
 
         // Decoded outside the lock: two threads may both decode a first sight, and one result wins.
         let pixmap = crate::image::decode_png(data);
         let size = pixmap.as_ref().map_or(0, |p| p.data().len()) + 64;
-        let mut map = self.pngs.map.lock().unwrap_or_else(|e| e.into_inner());
-        if self.pngs.bytes.fetch_add(size, Ordering::Relaxed) + size > PNG_BUDGET {
-            map.clear();
-            self.pngs.bytes.store(size, Ordering::Relaxed);
+        let mut store = self.pngs.lock().unwrap_or_else(|e| e.into_inner());
+        store.tick += 1;
+        let used = store.tick;
+        let entry = PngEntry {
+            _source: data.clone(),
+            pixmap: pixmap.clone(),
+            size,
+            used,
+        };
+        if let Some(old) = store.map.insert(key, entry) {
+            store.bytes -= old.size;
         }
-        map.insert(
-            key,
-            PngEntry {
-                _source: data.clone(),
-                pixmap: pixmap.clone(),
-            },
-        );
+        store.bytes += size;
+        // The picture just decoded always stays, even when it alone is over the budget.
+        while store.bytes > self.budgets.pngs && store.map.len() > 1 {
+            let oldest = store
+                .map
+                .iter()
+                .filter(|(k, _)| **k != key)
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| *k);
+            match oldest.and_then(|k| store.map.remove(&k)) {
+                Some(gone) => store.bytes -= gone.size,
+                None => break,
+            }
+        }
         pixmap
     }
 
@@ -144,22 +286,64 @@ impl RenderCache {
     pub(crate) fn insert_outline(&self, key: OutlineKey, outline: Arc<tiny_skia::Path>) {
         use std::sync::atomic::Ordering;
         let size = outline.verbs().len() + outline.points().len() * 8 + 64;
-        if self.outlines.bytes.fetch_add(size, Ordering::Relaxed) + size > OUTLINE_BUDGET {
-            for shard in &self.outlines.shards {
-                shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            }
-            self.outlines.bytes.store(size, Ordering::Relaxed);
-        }
         let shard = &self.outlines.shards[outline_shard(key)];
         shard.lock().unwrap_or_else(|e| e.into_inner()).insert(key, outline);
+
+        let tick = self.outlines.ticks.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut scales = self.outlines.scales.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = scales.entry(key.1).or_default();
+        entry.used = tick;
+        entry.bytes += size;
+        self.outlines.last_scale.store(u64::from(key.1), Ordering::Relaxed);
+
+        // Over the budget: drop the scales used longest ago one after another, the scale just used last of all.
+        while scales.values().map(|s| s.bytes).sum::<usize>() > self.budgets.outlines {
+            let oldest = scales
+                .iter()
+                .filter(|(scale, _)| **scale != key.1)
+                .min_by_key(|(_, s)| s.used)
+                .map(|(scale, _)| *scale);
+            if let Some(scale) = oldest {
+                scales.remove(&scale);
+                for shard in &self.outlines.shards {
+                    shard
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|k, _| k.1 != scale);
+                }
+            } else {
+                scales.clear();
+                for shard in &self.outlines.shards {
+                    shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                }
+                self.outlines.last_scale.store(u64::MAX, Ordering::Relaxed);
+                break;
+            }
+        }
     }
 
     pub(crate) fn insert_pattern(&self, key: PatternKey, tile: Arc<PatternTile>) {
-        let mut map = self.patterns.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= Self::MAX_TILES {
-            map.clear();
+        let size = tile_bytes(&tile);
+        let mut store = self.patterns.lock().unwrap_or_else(|e| e.into_inner());
+        store.tick += 1;
+        let tick = store.tick;
+        if let Some((old, _)) = store.map.insert(key, (tile, tick)) {
+            store.bytes -= tile_bytes(&old);
         }
-        map.insert(key, tile);
+        store.bytes += size;
+        // The tile just built always stays, even when it alone is over the budget.
+        while (store.map.len() > Self::MAX_TILES || store.bytes > self.budgets.patterns) && store.map.len() > 1 {
+            let oldest = store
+                .map
+                .iter()
+                .filter(|(k, _)| **k != key)
+                .min_by_key(|(_, e)| e.1)
+                .map(|(k, _)| *k);
+            match oldest.and_then(|k| store.map.remove(&k)) {
+                Some((gone, _)) => store.bytes -= tile_bytes(&gone),
+                None => break,
+            }
+        }
     }
 }
 
@@ -614,6 +798,78 @@ pub fn convert_blend_mode(mode: usvg::BlendMode) -> tiny_skia::BlendMode {
 
 #[cfg(test)]
 mod tests {
+
+    fn outline_of(points: usize) -> std::sync::Arc<tiny_skia::Path> {
+        let mut pb = tiny_skia::PathBuilder::new();
+        pb.move_to(0.0, 0.0);
+        for i in 0..points {
+            pb.line_to(i as f32 + 1.0, 1.0);
+        }
+        std::sync::Arc::new(pb.finish().unwrap())
+    }
+
+    /// Past the budget the scale used longest ago goes first; the scale being drawn and the one before stay.
+    #[test]
+    fn outlines_are_evicted_by_scale() {
+        let one = outline_of(100);
+        let size = one.verbs().len() + one.points().len() * 8 + 64;
+        // room for two scales of two outlines each
+        let cache = super::RenderCache::with_budgets(super::CacheBudgets {
+            outlines: size * 4,
+            ..super::CacheBudgets::default()
+        });
+        for (path, scale) in [(1usize, 10u32), (2, 10), (3, 20), (4, 20)] {
+            cache.insert_outline((path << 4, scale), outline_of(100));
+        }
+        assert_eq!(cache.held_bytes().0, size * 4);
+        // scale 10 is used again, so scale 20 is now the older one
+        assert!(cache.outline((1 << 4, 10)).is_some());
+        assert!(cache.outline((2 << 4, 10)).is_some());
+        cache.insert_outline((5 << 4, 30), outline_of(100));
+        assert!(cache.outline((3 << 4, 20)).is_none());
+        assert!(cache.outline((4 << 4, 20)).is_none());
+        assert!(cache.outline((1 << 4, 10)).is_some());
+        assert!(cache.outline((5 << 4, 30)).is_some());
+        assert!(cache.held_bytes().0 <= size * 4);
+        cache.trim();
+        assert_eq!(cache.held_bytes(), (0, 0, 0));
+        assert!(cache.outline((1 << 4, 10)).is_none());
+    }
+
+    /// Pattern tiles are bounded by bytes, and the least recently used goes first.
+    #[test]
+    fn pattern_tiles_are_bounded_by_bytes() {
+        let tile = || {
+            std::sync::Arc::new(super::PatternTile {
+                pixmap: tiny_skia::Pixmap::new(16, 16).unwrap(),
+                transform: tiny_skia::Transform::identity(),
+            })
+        };
+        let each = 16 * 16 * 4 + 64;
+        let cache = super::RenderCache::with_budgets(super::CacheBudgets {
+            patterns: each * 2,
+            ..super::CacheBudgets::default()
+        });
+        let key = |n: usize| (n, 1u32, 1u32, [0, 0, 1, 1]);
+        cache.insert_pattern(key(1), tile());
+        cache.insert_pattern(key(2), tile());
+        assert!(cache.pattern(key(1)).is_some());
+        cache.insert_pattern(key(3), tile());
+        assert!(cache.pattern(key(2)).is_none());
+        assert!(cache.pattern(key(1)).is_some());
+        assert!(cache.pattern(key(3)).is_some());
+        assert_eq!(cache.held_bytes().2, each * 2);
+
+        // a tile over the whole budget is still kept, alone
+        let tiny = super::RenderCache::with_budgets(super::CacheBudgets {
+            patterns: 1,
+            ..super::CacheBudgets::default()
+        });
+        tiny.insert_pattern(key(1), tile());
+        tiny.insert_pattern(key(2), tile());
+        assert!(tiny.pattern(key(1)).is_none());
+        assert!(tiny.pattern(key(2)).is_some());
+    }
 
     /// A layer over the limit is skipped, one under it is drawn.
     #[test]

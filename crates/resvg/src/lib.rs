@@ -26,7 +26,7 @@ mod mask;
 mod path;
 mod render;
 
-pub use render::{prepare_layer, PreparedLayer, PreparedLayers, RenderCache};
+pub use render::{prepare_layer, CacheBudgets, PreparedLayer, PreparedLayers, RenderCache};
 
 /// Renders a tree onto the pixmap.
 ///

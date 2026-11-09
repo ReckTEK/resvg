@@ -1728,6 +1728,15 @@ impl Tree {
         &self.fontdb
     }
 
+    /// Drops the tree's font database, and with it every font file the document used.
+    ///
+    /// Text is already flattened to paths when the tree is built, and rendering never reads the table, so a host that
+    /// only draws the tree can release the fonts right after opening it. [`Tree::fontdb`] then returns an empty table.
+    #[cfg(feature = "text")]
+    pub fn release_fonts(&mut self) {
+        self.fontdb = Arc::new(fontdb::Database::new());
+    }
+
     pub(crate) fn collect_paint_servers(&mut self) {
         loop_over_paint_servers(&self.root, &mut |paint| match paint {
             Paint::Color(_) => {}
