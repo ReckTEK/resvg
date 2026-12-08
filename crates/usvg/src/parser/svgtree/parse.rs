@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use roxmltree::Error;
-use simplecss::Declaration;
+use crate::parser::css::{self, Declaration};
 use svgtypes::FontShorthand;
 
 use super::{AId, Attribute, Document, EId, NodeData, NodeId, NodeKind, ShortRange, SvgNode};
@@ -14,13 +14,17 @@ const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 const XML_NAMESPACE_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
 impl<'input> Document<'input> {
-    /// Parses a [`Document`] from a [`roxmltree::Document`].
-    pub fn parse_tree(
+    /// Parses a [`Document`] from a [`roxmltree::Document`]. Stops with an error past `max_nodes`
+    /// nodes or `max_depth` levels, counting `<use>` expansion, before allocating them. `env` is what
+    /// CSS conditions and units look at.
+    pub(crate) fn parse_tree_with_env(
         xml: &roxmltree::Document<'input>,
         injected_stylesheet: Option<&'input str>,
+        max_nodes: u32,
         max_depth: u32,
+        env: css::Env,
     ) -> Result<Document<'input>, Error> {
-        parse(xml, injected_stylesheet, max_depth)
+        parse(xml, injected_stylesheet, max_nodes, max_depth, env)
     }
 
     pub(crate) fn append(&mut self, parent_id: NodeId, kind: NodeKind) -> NodeId {
@@ -66,13 +70,20 @@ impl<'input> Document<'input> {
 fn parse<'input>(
     xml: &roxmltree::Document<'input>,
     injected_stylesheet: Option<&'input str>,
+    max_nodes: u32,
     max_depth: u32,
+    mut env: css::Env,
 ) -> Result<Document<'input>, Error> {
+    css::fill_viewport(xml, &mut env);
     let mut doc = Document {
         nodes: Vec::new(),
         attrs: Vec::new(),
         links: HashMap::new(),
         circular_references: HashSet::new(),
+        max_nodes,
+        max_depth,
+        modern_units: env.modern_units,
+        ex_ratio: env.font_units[0],
     };
 
     // build a map of id -> node for resolve_href
@@ -92,7 +103,7 @@ fn parse<'input>(
     });
 
     let style_texts = style_texts(xml);
-    let style_sheet = resolve_css(&style_texts, injected_stylesheet);
+    let style_sheet = resolve_css(&style_texts, injected_stylesheet, env);
 
     parse_xml_node_children(
         xml.root(),
@@ -145,7 +156,7 @@ fn parse_xml_node_children<'input>(
     parent: roxmltree::Node<'_, 'input>,
     origin: roxmltree::Node,
     parent_id: NodeId,
-    style_sheet: &simplecss::StyleSheet,
+    style_sheet: &css::StyleSheet,
     ignore_ids: bool,
     depth: u32,
     max_depth: u32,
@@ -173,14 +184,14 @@ fn parse_xml_node<'input>(
     node: roxmltree::Node<'_, 'input>,
     origin: roxmltree::Node,
     parent_id: NodeId,
-    style_sheet: &simplecss::StyleSheet,
+    style_sheet: &css::StyleSheet,
     ignore_ids: bool,
     depth: u32,
     max_depth: u32,
     doc: &mut Document<'input>,
     id_map: &HashMap<&str, roxmltree::Node<'_, 'input>>,
 ) -> Result<(), Error> {
-    if depth > max_depth {
+    if depth > doc.max_depth {
         return Err(Error::NodesLimitReached);
     }
 
@@ -234,7 +245,7 @@ pub(crate) fn parse_svg_element<'input>(
     xml_node: roxmltree::Node<'_, 'input>,
     parent_id: NodeId,
     tag_name: EId,
-    style_sheet: &simplecss::StyleSheet,
+    style_sheet: &css::StyleSheet,
     ignore_ids: bool,
     doc: &mut Document<'input>,
 ) -> Result<NodeId, Error> {
@@ -292,14 +303,12 @@ pub(crate) fn parse_svg_element<'input>(
             }
         }
 
-        let added = append_attribute(
-            parent_id,
-            tag_name,
-            aid,
-            attr.value_storage().clone(),
-            false,
-            doc,
-        );
+        let value = match css::value::process(attr.name(), attr.value(), xml_node, style_sheet) {
+            Some(v) => roxmltree::StringStorage::new_owned(&v),
+            None => attr.value_storage().clone(),
+        };
+
+        let added = append_attribute(parent_id, tag_name, aid, value, false, doc);
         if added && aid == AId::Href {
             href_idx = Some(doc.attrs.len() - 1);
         }
@@ -349,10 +358,13 @@ pub(crate) fn parse_svg_element<'input>(
 
     // Apply CSS.
     for rule in &style_sheet.rules {
-        if rule.selector.matches(&XmlNode(xml_node)) {
+        if rule.selector.matches(&css::xml::XmlNode(xml_node)) {
             for declaration in &rule.declarations {
                 write_declaration(
                     declaration,
+                    tag_name,
+                    xml_node,
+                    style_sheet,
                     roxmltree::StringStorage::new_owned,
                     &mut insert_attribute,
                 );
@@ -365,18 +377,24 @@ pub(crate) fn parse_svg_element<'input>(
         match style.value_storage() {
             roxmltree::StringStorage::Borrowed(value) => write_declarations(
                 value,
+                tag_name,
+                xml_node,
+                style_sheet,
                 roxmltree::StringStorage::Borrowed,
                 &mut insert_attribute,
             ),
             roxmltree::StringStorage::Owned(_) => write_declarations(
                 style.value(),
+                tag_name,
+                xml_node,
+                style_sheet,
                 roxmltree::StringStorage::new_owned,
                 &mut insert_attribute,
             ),
         }
     }
 
-    if doc.nodes.len() > 1_000_000 {
+    if doc.nodes.len() > doc.max_nodes as usize {
         return Err(Error::NodesLimitReached);
     }
 
@@ -393,27 +411,53 @@ pub(crate) fn parse_svg_element<'input>(
 
 fn write_declarations<'a, 'input>(
     text: &'a str,
+    tag_name: EId,
+    xml_node: roxmltree::Node<'_, '_>,
+    style_sheet: &css::StyleSheet,
     storage: fn(&'a str) -> roxmltree::StringStorage<'input>,
     insert: &mut impl FnMut(AId, roxmltree::StringStorage<'input>, bool),
 ) {
-    for declaration in simplecss::DeclarationTokenizer::from(text) {
-        write_declaration(&declaration, storage, insert);
+    for declaration in css::DeclarationTokenizer::from(text) {
+        write_declaration(&declaration, tag_name, xml_node, style_sheet, storage, insert);
     }
 }
 
 fn write_declaration<'a, 'input>(
     declaration: &Declaration<'a>,
+    tag_name: EId,
+    xml_node: roxmltree::Node<'_, '_>,
+    style_sheet: &css::StyleSheet,
     storage: fn(&'a str) -> roxmltree::StringStorage<'input>,
     insert: &mut impl FnMut(AId, roxmltree::StringStorage<'input>, bool),
 ) {
     // TODO: perform XML attribute normalization
     let imp = declaration.important;
-    let val = declaration.value;
+    let processed = css::value::process(declaration.name, declaration.value, xml_node, style_sheet);
+    let make_storage = |slice: &'a str, processed: &Option<String>| match processed {
+        Some(s) => roxmltree::StringStorage::new_owned(s),
+        None => storage(slice),
+    };
+    let val = processed.as_deref().unwrap_or(declaration.value);
 
-    if declaration.name == "marker" {
-        insert(AId::MarkerStart, storage(val), imp);
-        insert(AId::MarkerMid, storage(val), imp);
-        insert(AId::MarkerEnd, storage(val), imp);
+    if declaration.name == "d" && !style_sheet.env.modern_units {
+        // Upstream does not read the `d` property.
+    } else if declaration.name == "d" {
+        // The `d` property: `path("M 0 0 L 10 10")` or `none`.
+        let v = val.trim();
+        if let Some(inner) = v.strip_prefix("path(").and_then(|r| r.strip_suffix(')')) {
+            // The optional fill rule comes before the string.
+            let inner = inner.trim();
+            let inner = inner
+                .strip_prefix("nonzero,")
+                .or_else(|| inner.strip_prefix("evenodd,"))
+                .unwrap_or(inner)
+                .trim();
+            insert(AId::D, roxmltree::StringStorage::new_owned(&css::unquote(inner)), imp);
+        }
+    } else if declaration.name == "marker" {
+        insert(AId::MarkerStart, make_storage(declaration.value, &processed), imp);
+        insert(AId::MarkerMid, make_storage(declaration.value, &processed), imp);
+        insert(AId::MarkerEnd, make_storage(declaration.value, &processed), imp);
     } else if declaration.name == "font" {
         if let Ok(shorthand) = FontShorthand::from_str(val) {
             // First we need to reset all values to their default.
@@ -436,19 +480,19 @@ fn write_declaration<'a, 'input>(
 
             // Then, we set the properties that have been declared.
             if let Some(s) = shorthand.font_stretch {
-                insert(AId::FontStretch, storage(s), imp);
+                insert(AId::FontStretch, roxmltree::StringStorage::new_owned(s), imp);
             }
             if let Some(s) = shorthand.font_weight {
-                insert(AId::FontWeight, storage(s), imp);
+                insert(AId::FontWeight, roxmltree::StringStorage::new_owned(s), imp);
             }
             if let Some(s) = shorthand.font_variant {
-                insert(AId::FontVariant, storage(s), imp);
+                insert(AId::FontVariant, roxmltree::StringStorage::new_owned(s), imp);
             }
             if let Some(s) = shorthand.font_style {
-                insert(AId::FontStyle, storage(s), imp);
+                insert(AId::FontStyle, roxmltree::StringStorage::new_owned(s), imp);
             }
-            insert(AId::FontSize, storage(shorthand.font_size), imp);
-            insert(AId::FontFamily, storage(shorthand.font_family), imp);
+            insert(AId::FontSize, roxmltree::StringStorage::new_owned(shorthand.font_size), imp);
+            insert(AId::FontFamily, roxmltree::StringStorage::new_owned(shorthand.font_family), imp);
         } else {
             log::warn!(
                 "Failed to parse {} value: '{}'",
@@ -457,9 +501,9 @@ fn write_declaration<'a, 'input>(
             );
         }
     } else if let Some(aid) = AId::from_str(declaration.name) {
-        // Parse only the presentation attributes.
-        if aid.is_presentation() {
-            insert(aid, storage(val), imp);
+        // Parse only the presentation attributes, and the geometry properties of SVG 2 where they apply.
+        if aid.is_presentation() || (style_sheet.env.modern_units && is_geometry_property(tag_name, aid)) {
+            insert(aid, make_storage(declaration.value, &processed), imp);
         }
     }
 }
@@ -483,6 +527,11 @@ fn append_attribute<'input>(
     // Ignore `xlink:href` on `tspan` (which was originally `tref` or `a`),
     // because we will convert `tref` into `tspan` anyway.
     if tag_name == EId::Tspan && aid == AId::Href {
+        return false;
+    }
+
+    // Properties and attributes that only `modern_units` reads are dropped without it.
+    if !doc.modern_units && aid.is_modern() {
         return false;
     }
 
@@ -617,7 +666,7 @@ fn parse_svg_use_element<'input>(
     node: roxmltree::Node<'_, 'input>,
     origin: roxmltree::Node,
     parent_id: NodeId,
-    style_sheet: &simplecss::StyleSheet,
+    style_sheet: &css::StyleSheet,
     depth: u32,
     max_depth: u32,
     doc: &mut Document<'input>,
@@ -713,8 +762,9 @@ fn style_texts(xml: &roxmltree::Document) -> Vec<String> {
 fn resolve_css<'a>(
     style_texts: &'a [String],
     style_sheet: Option<&'a str>,
-) -> simplecss::StyleSheet<'a> {
-    let mut sheet = simplecss::StyleSheet::new();
+    env: css::Env,
+) -> css::StyleSheet<'a> {
+    let mut sheet = css::StyleSheet::new(env);
 
     // Injected style sheets do not override internal ones (we mimic the logic of rsvg-convert),
     // so we need to parse it first.
@@ -729,34 +779,19 @@ fn resolve_css<'a>(
     sheet
 }
 
-struct XmlNode<'a, 'input: 'a>(roxmltree::Node<'a, 'input>);
-
-impl simplecss::Element for XmlNode<'_, '_> {
-    fn parent_element(&self) -> Option<Self> {
-        self.0.parent_element().map(XmlNode)
-    }
-
-    fn prev_sibling_element(&self) -> Option<Self> {
-        self.0.prev_sibling_element().map(XmlNode)
-    }
-
-    fn has_local_name(&self, local_name: &str) -> bool {
-        self.0.tag_name().name() == local_name
-    }
-
-    fn attribute_matches(&self, local_name: &str, operator: simplecss::AttributeOperator) -> bool {
-        match self.0.attribute(local_name) {
-            Some(value) => operator.matches(value),
-            None => false,
-        }
-    }
-
-    fn pseudo_class_matches(&self, class: simplecss::PseudoClass) -> bool {
-        match class {
-            simplecss::PseudoClass::FirstChild => self.prev_sibling_element().is_none(),
-            // TODO: lang
-            _ => false, // Since we are querying a static SVG we can ignore other pseudo-classes.
-        }
+/// Whether `aid` is a geometry property of SVG 2 that CSS may set on this element: `x`, `y`, `width` and `height` on `svg`,
+/// `rect`, `image` and `use`, `cx` and `cy` on `circle` and `ellipse`, `r` on `circle`, `rx` and `ry` on `ellipse`
+/// and `rect`.
+fn is_geometry_property(tag_name: EId, aid: AId) -> bool {
+    match aid {
+        AId::X | AId::Y | AId::Width | AId::Height => matches!(
+            tag_name,
+            EId::Svg | EId::Rect | EId::Image | EId::Use
+        ),
+        AId::Cx | AId::Cy => matches!(tag_name, EId::Circle | EId::Ellipse),
+        AId::R => tag_name == EId::Circle,
+        AId::Rx | AId::Ry => matches!(tag_name, EId::Ellipse | EId::Rect),
+        _ => false,
     }
 }
 
@@ -826,6 +861,9 @@ impl CycleSearch {
     /// chain.
     fn with_content<'a, 'input: 'a>(&mut self, node: SvgNode<'a, 'input>) -> SvgNode<'a, 'input> {
         if !matches!(node.tag_name(), Some(EId::Pattern | EId::Filter)) {
+            return node;
+        }
+        if node.document().modern_units && node.tag_name() == Some(EId::Filter) {
             return node;
         }
 

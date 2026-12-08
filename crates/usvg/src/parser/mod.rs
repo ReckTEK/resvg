@@ -1,14 +1,17 @@
 // Copyright 2018 the Resvg Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+mod basic_shape;
 mod clippath;
 mod converter;
+mod css;
 mod filter;
 mod image;
 mod marker;
 mod mask;
 mod options;
 mod paint_server;
+mod portable;
 mod shapes;
 mod style;
 mod svgtree;
@@ -20,6 +23,7 @@ mod use_node;
 mod text;
 #[cfg(feature = "text")]
 pub(crate) use converter::Cache;
+pub use css::{FontFace, FontFaceSource};
 pub use image::{ImageHrefDataResolverFn, ImageHrefResolver, ImageHrefStringResolverFn};
 pub use options::{DEFAULT_MAX_DEPTH, Options, Resolvers};
 #[cfg(feature = "writer")]
@@ -137,6 +141,7 @@ impl crate::Tree {
             image_rendering: opt.image_rendering,
             default_size: opt.default_size,
             max_depth: opt.max_depth,
+            max_nodes: opt.max_nodes,
             ..Options::default()
         };
         let nested_resolvers = Resolvers {
@@ -166,7 +171,7 @@ impl crate::Tree {
         let doc = {
             let xml = roxmltree::Document::parse_with_options(text, xml_opt)
                 .map_err(Error::ParsingFailed)?;
-            svgtree::Document::parse_tree(&xml, opt.style_sheet.as_deref(), opt.max_depth)?
+            parse_svgtree(&xml, opt, resolvers)?
         };
 
         self::converter::convert_doc(&doc, opt, resolvers)
@@ -178,9 +183,70 @@ impl crate::Tree {
         opt: &Options,
         resolvers: &Resolvers,
     ) -> Result<Self, Error> {
-        let doc = svgtree::Document::parse_tree(doc, opt.style_sheet.as_deref(), opt.max_depth)?;
+        let doc = parse_svgtree(doc, opt, resolvers)?;
         self::converter::convert_doc(&doc, opt, resolvers)
     }
+}
+
+fn parse_svgtree<'input>(
+    xml: &roxmltree::Document<'input>,
+    opt: &'input Options,
+    #[allow(unused_variables)] resolvers: &Resolvers,
+) -> Result<svgtree::Document<'input>, Error> {
+    let env = css::Env {
+        dark: opt.prefers_dark,
+        modern_units: opt.modern_units,
+        dpi: opt.dpi,
+        font_size: opt.font_size,
+        ..css::Env::default()
+    };
+    // The units of a font (`ex`, `ch`, `lh`) are the metrics of the root font, as in browsers.
+    #[cfg(feature = "text")]
+    let env = match opt
+        .modern_units
+        .then(|| text::root_font_ratios(xml, opt, resolvers))
+        .flatten()
+    {
+        Some(font_units) => css::Env { font_units, ..env },
+        None => env,
+    };
+    Ok(svgtree::Document::parse_tree_with_env(
+        xml,
+        opt.style_sheet.as_deref(),
+        opt.max_nodes.unwrap_or(1_000_000),
+        opt.max_depth,
+        env,
+    )?)
+}
+
+/// The `@font-face` rules of a document, in order: from its `<style>` elements and from the
+/// injected style sheet of `opt`, with `@media` blocks that do not apply left out.
+///
+/// The host reads the fonts out of the rules before conversion and gives them to the font
+/// resolver. Nothing is fetched here.
+pub fn font_faces(doc: &roxmltree::Document, opt: &Options) -> Vec<FontFace> {
+    let mut env = css::Env {
+        dark: opt.prefers_dark,
+        modern_units: opt.modern_units,
+        dpi: opt.dpi,
+        font_size: opt.font_size,
+        ..css::Env::default()
+    };
+    css::fill_viewport(doc, &mut env);
+
+    let mut faces = Vec::new();
+    if let Some(sheet) = opt.style_sheet.as_deref() {
+        faces.extend(css::font_faces_of(sheet, &env));
+    }
+    for node in doc.descendants().filter(|n| n.has_tag_name("style")) {
+        if matches!(node.attribute("type"), Some(t) if t != "text/css") {
+            continue;
+        }
+        if let Some(text) = node.text() {
+            faces.extend(css::font_faces_of(text, &env));
+        }
+    }
+    faces
 }
 
 /// Decompresses an SVGZ file.

@@ -6,7 +6,7 @@ use crate::render::Context;
 pub fn render(
     path: &usvg::Path,
     blend_mode: tiny_skia::BlendMode,
-    ctx: &Context,
+    ctx: &Context<'_>,
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::PixmapMut,
 ) {
@@ -26,7 +26,7 @@ pub fn render(
 pub fn fill_path(
     path: &usvg::Path,
     blend_mode: tiny_skia::BlendMode,
-    ctx: &Context,
+    ctx: &Context<'_>,
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::PixmapMut,
 ) -> Option<()> {
@@ -42,7 +42,7 @@ pub fn fill_path(
         usvg::FillRule::EvenOdd => tiny_skia::FillRule::EvenOdd,
     };
 
-    let pattern_pixmap;
+    let pattern_tile;
     let mut paint = tiny_skia::Paint::default();
     match fill.paint() {
         usvg::Paint::Color(c) => {
@@ -55,15 +55,13 @@ pub fn fill_path(
             paint.shader = convert_radial_gradient(rg, fill.opacity())?;
         }
         usvg::Paint::Pattern(pattern) => {
-            let (patt_pix, patt_ts) = render_pattern_pixmap(pattern, ctx, transform)?;
-
-            pattern_pixmap = patt_pix;
+            pattern_tile = render_pattern_pixmap(pattern, ctx, transform)?;
             paint.shader = tiny_skia::Pattern::new(
-                pattern_pixmap.as_ref(),
+                pattern_tile.pixmap.as_ref(),
                 tiny_skia::SpreadMode::Repeat,
                 tiny_skia::FilterQuality::Bicubic,
                 fill.opacity().get(),
-                patt_ts,
+                pattern_tile.transform,
             );
         }
     }
@@ -77,12 +75,12 @@ pub fn fill_path(
 fn stroke_path(
     path: &usvg::Path,
     blend_mode: tiny_skia::BlendMode,
-    ctx: &Context,
+    ctx: &Context<'_>,
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::PixmapMut,
 ) -> Option<()> {
     let stroke = path.stroke()?;
-    let pattern_pixmap;
+    let pattern_tile;
     let mut paint = tiny_skia::Paint::default();
     match stroke.paint() {
         usvg::Paint::Color(c) => {
@@ -95,24 +93,85 @@ fn stroke_path(
             paint.shader = convert_radial_gradient(rg, stroke.opacity())?;
         }
         usvg::Paint::Pattern(pattern) => {
-            let (patt_pix, patt_ts) = render_pattern_pixmap(pattern, ctx, transform)?;
-
-            pattern_pixmap = patt_pix;
+            pattern_tile = render_pattern_pixmap(pattern, ctx, transform)?;
             paint.shader = tiny_skia::Pattern::new(
-                pattern_pixmap.as_ref(),
+                pattern_tile.pixmap.as_ref(),
                 tiny_skia::SpreadMode::Repeat,
                 tiny_skia::FilterQuality::Bicubic,
                 stroke.opacity().get(),
-                patt_ts,
+                pattern_tile.transform,
             );
         }
     }
     paint.anti_alias = path.rendering_mode().use_shape_antialiasing();
     paint.blend_mode = blend_mode;
 
-    pixmap.stroke_path(path.data(), &paint, &stroke.to_tiny_skia(), transform, None);
+    let stroke = stroke.to_tiny_skia();
+    if stroke.width < 0.0 {
+        return None;
+    }
+
+    // `PixmapMut::stroke_path` draws a thin stroke as a hairline and turns any other into an outline (dashed first) that it
+    // fills. The outline depends only on the path and the resolution scale, so it is made once and kept, and filled here as
+    // `stroke_path` fills it: the same bytes.
+    if treat_as_hairline(&paint, &stroke, transform) {
+        pixmap.stroke_path(path.data(), &paint, &stroke, transform, None);
+        return Some(());
+    }
+
+    let res_scale = tiny_skia::PathStroker::compute_resolution_scale(&transform);
+    let key = (path as *const usvg::Path as usize, res_scale.to_bits());
+    let outline = match ctx.cache.outline(key) {
+        Some(outline) => outline,
+        None => {
+            let dashed;
+            let source = match stroke.dash {
+                Some(ref dash) => {
+                    dashed = path.data().dash(dash, res_scale)?;
+                    &dashed
+                }
+                None => path.data(),
+            };
+            let outline = std::sync::Arc::new(source.stroke(&stroke, res_scale)?);
+            ctx.cache.insert_outline(key, outline.clone());
+            outline
+        }
+    };
+    pixmap.fill_path(&outline, &paint, tiny_skia::FillRule::Winding, transform, None);
 
     Some(())
+}
+
+/// Whether `tiny-skia` draws a stroke of this width as a hairline (the same test as its `treat_as_hairline`).
+fn treat_as_hairline(
+    paint: &tiny_skia::Paint,
+    stroke: &tiny_skia::Stroke,
+    mut ts: tiny_skia::Transform,
+) -> bool {
+    fn fast_len(p: tiny_skia::Point) -> f32 {
+        let mut x = p.x.abs();
+        let mut y = p.y.abs();
+        if x < y {
+            std::mem::swap(&mut x, &mut y);
+        }
+        x + y * 0.5
+    }
+
+    if stroke.width == 0.0 {
+        return true;
+    }
+    if !paint.anti_alias {
+        return false;
+    }
+
+    ts.tx = 0.0;
+    ts.ty = 0.0;
+    let mut points = [
+        tiny_skia::Point::from_xy(stroke.width, 0.0),
+        tiny_skia::Point::from_xy(0.0, stroke.width),
+    ];
+    ts.map_points(&mut points);
+    fast_len(points[0]) <= 1.0 && fast_len(points[1]) <= 1.0
 }
 
 fn convert_linear_gradient(
@@ -200,7 +259,7 @@ fn linear_rgb_stops(stops: &[(f32, tiny_skia::Color)]) -> Vec<(f32, tiny_skia::C
             if v <= 0.04045 {
                 v / 12.92
             } else {
-                ((v + 0.055) / 1.055).powf(2.4)
+                libm::powf((v + 0.055) / 1.055, 2.4)
             }
         };
         [f(c[0]), f(c[1]), f(c[2]), c[3]]
@@ -211,7 +270,7 @@ fn linear_rgb_stops(stops: &[(f32, tiny_skia::Color)]) -> Vec<(f32, tiny_skia::C
             if v <= 0.0031308 {
                 v * 12.92
             } else {
-                1.055 * v.powf(1.0 / 2.4) - 0.055
+                1.055 * libm::powf(v, 1.0 / 2.4) - 0.055
             }
         };
         [f(c[0]), f(c[1]), f(c[2]), c[3]]
@@ -258,34 +317,59 @@ fn linear_rgb_stops(stops: &[(f32, tiny_skia::Color)]) -> Vec<(f32, tiny_skia::C
 
 fn render_pattern_pixmap(
     pattern: &usvg::Pattern,
-    ctx: &Context,
+    ctx: &Context<'_>,
     transform: tiny_skia::Transform,
-) -> Option<(tiny_skia::Pixmap, tiny_skia::Transform)> {
+) -> Option<std::sync::Arc<crate::render::PatternTile>> {
     let (sx, sy) = {
         let ts2 = transform.pre_concat(pattern.transform());
         ts2.get_scale()
     };
+
+    // The tile depends on the pattern and the scale only, not on where the path is.
+    let key = crate::render::pattern_key(pattern, sx, sy, ctx.max_bbox);
+    if let Some(tile) = ctx.cache.pattern(key) {
+        return Some(tile);
+    }
 
     let rect = pattern.rect();
     let img_size = tiny_skia::IntSize::from_wh(
         (rect.width() * sx).round() as u32,
         (rect.height() * sy).round() as u32,
     )?;
+
+    let tile_pixels = u64::from(img_size.width()) * u64::from(img_size.height());
+    if tile_pixels > ctx.max_layer_pixels {
+        log::warn!(
+            "A pattern tile of {} pixels is over the limit of {}. Skipped.",
+            tile_pixels,
+            ctx.max_layer_pixels
+        );
+        return None;
+    }
+
     let mut pixmap = tiny_skia::Pixmap::new(img_size.width(), img_size.height())?;
 
     let sx = img_size.width() as f32 / rect.width();
     let sy = img_size.height() as f32 / rect.height();
     let transform = tiny_skia::Transform::from_scale(sx, sy);
-    let ctx = Context {
+    let pattern_ctx = Context {
         max_bbox: ctx.max_bbox,
         needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height())?,
+        max_layer_pixels: ctx.max_layer_pixels,
+        cache: ctx.cache,
+        prepared: None,
     };
-    crate::render::render_nodes(pattern.root(), &ctx, transform, &mut pixmap.as_mut());
+    crate::render::render_nodes(pattern.root(), &pattern_ctx, transform, &mut pixmap.as_mut());
 
     let mut ts = tiny_skia::Transform::default();
     ts = ts.pre_concat(pattern.transform());
     ts = ts.pre_translate(rect.x(), rect.y());
     ts = ts.pre_scale(1.0 / sx, 1.0 / sy);
 
-    Some((pixmap, ts))
+    let tile = std::sync::Arc::new(crate::render::PatternTile {
+        pixmap,
+        transform: ts,
+    });
+    ctx.cache.insert_pattern(key, tile.clone());
+    Some(tile)
 }

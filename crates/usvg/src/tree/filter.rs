@@ -14,6 +14,7 @@ use crate::{Group, NonEmptyString, NonZeroRect};
 pub struct Filter {
     pub(crate) id: NonEmptyString,
     pub(crate) filter: filtra_types::Filter<Group>,
+    pub(crate) modern: bool,
 }
 
 impl Filter {
@@ -31,6 +32,12 @@ impl Filter {
     pub fn rect(&self) -> NonZeroRect {
         let region = self.filter.region;
         NonZeroRect::from_xywh(region.x, region.y, region.width, region.height).unwrap()
+    }
+
+    /// Whether the filter was read with `Options::modern_units`: it is then drawn the way browsers draw it where they differ
+    /// from the upstream reference pictures (the specification's box blur, turbulence at `i + 1`, portable `libm` math).
+    pub fn modern(&self) -> bool {
+        self.modern
     }
 }
 

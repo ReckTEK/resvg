@@ -29,6 +29,10 @@ pub(crate) fn convert_path(node: SvgNode) -> Option<Arc<Path>> {
     convert_path_data(value)
 }
 
+pub(crate) fn path_from_data(value: &str) -> Option<Arc<Path>> {
+    convert_path_data(value)
+}
+
 pub(crate) fn convert_path_data(value: &str) -> Option<Arc<Path>> {
     let mut builder = tiny_skia_path::PathBuilder::new();
     for segment in svgtypes::SimplifyingPathParser::from(value) {
@@ -326,13 +330,62 @@ fn convert_ellipse(node: SvgNode, state: &converter::State) -> Option<Arc<Path>>
     ellipse_to_path(cx, cy, rx, ry)
 }
 
-fn ellipse_to_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Arc<Path>> {
+pub(crate) fn ellipse_to_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Arc<Path>> {
     let mut builder = tiny_skia_path::PathBuilder::new();
     builder.move_to(cx + rx, cy);
     builder.arc_to(rx, ry, 0.0, false, true, cx, cy + ry);
     builder.arc_to(rx, ry, 0.0, false, true, cx - rx, cy);
     builder.arc_to(rx, ry, 0.0, false, true, cx, cy - ry);
     builder.arc_to(rx, ry, 0.0, false, true, cx + rx, cy);
+    builder.close();
+    builder.finish().map(Arc::new)
+}
+
+/// A rectangle whose four corners are each an ellipse quarter (`radii` are the horizontal and vertical radius of the top-left,
+/// top-right, bottom-right and bottom-left corner). Radii that do not fit are scaled down together, as CSS says.
+pub(crate) fn rounded_rect_path(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radii: [(f32, f32); 4],
+) -> Option<Arc<Path>> {
+    let mut radii = radii;
+    let mut f = 1.0f32;
+    let sides = [
+        (width, radii[0].0 + radii[1].0),
+        (height, radii[1].1 + radii[2].1),
+        (width, radii[2].0 + radii[3].0),
+        (height, radii[3].1 + radii[0].1),
+    ];
+    for (length, sum) in sides {
+        if sum > length && sum > 0.0 {
+            f = f.min(length / sum);
+        }
+    }
+    for r in &mut radii {
+        r.0 *= f;
+        r.1 *= f;
+    }
+    let [(tlx, tly), (trx, try_), (brx, bry), (blx, bly)] = radii;
+    let mut builder = tiny_skia_path::PathBuilder::new();
+    builder.move_to(x + tlx, y);
+    builder.line_to(x + width - trx, y);
+    if trx > 0.0 && try_ > 0.0 {
+        builder.arc_to(trx, try_, 0.0, false, true, x + width, y + try_);
+    }
+    builder.line_to(x + width, y + height - bry);
+    if brx > 0.0 && bry > 0.0 {
+        builder.arc_to(brx, bry, 0.0, false, true, x + width - brx, y + height);
+    }
+    builder.line_to(x + blx, y + height);
+    if blx > 0.0 && bly > 0.0 {
+        builder.arc_to(blx, bly, 0.0, false, true, x, y + height - bly);
+    }
+    builder.line_to(x, y + tly);
+    if tlx > 0.0 && tly > 0.0 {
+        builder.arc_to(tlx, tly, 0.0, false, true, x + tlx, y);
+    }
     builder.close();
     builder.finish().map(Arc::new)
 }

@@ -300,6 +300,11 @@ fn collect_text_chunks_impl(
             word_spacing: parent.resolve_length(AId::WordSpacing, state, 0.0),
             text_length,
             length_adjust: parent.find_attribute(AId::LengthAdjust).unwrap_or_default(),
+            features: if state.opt.modern_units {
+                font_features(parent)
+            } else {
+                Vec::new()
+            },
         };
 
         let mut is_new_span = true;
@@ -368,6 +373,14 @@ fn resolve_text_flow(
 ) -> Option<TextFlow> {
     let (id, path, author_length) = resolve_text_flow_path(node, state, cache)?;
 
+    // SVG 2: `side="right"` puts the text on the right of the path, which is the same as running
+    // it along the path backwards.
+    let path = if node.attribute::<&str>(AId::Side) == Some("right") {
+        reverse_path(&path).map(Arc::new).unwrap_or(path)
+    } else {
+        path
+    };
+
     let start_offset: Length = node.attribute(AId::StartOffset).unwrap_or_default();
     let start_offset = if start_offset.unit == LengthUnit::Percent {
         // 'If a percentage is given, then the `startOffset` represents
@@ -434,7 +447,7 @@ fn resolve_text_flow_href(
 
 fn convert_font(node: SvgNode, state: &converter::State) -> Font {
     let style: FontStyle = node.find_attribute(AId::FontStyle).unwrap_or_default();
-    let stretch = conv_font_stretch(node);
+    let stretch = conv_font_stretch(node, state.opt.modern_units);
     let weight = resolve_font_weight(node);
     let mut variations = parse_font_variation_settings(node);
 
@@ -602,7 +615,7 @@ fn parse_font_variation_settings(node: SvgNode) -> Vec<FontVariation> {
 }
 
 // TODO: properly resolve narrower/wider
-fn conv_font_stretch(node: SvgNode) -> FontStretch {
+fn conv_font_stretch(node: SvgNode, modern: bool) -> FontStretch {
     if let Some(n) = node.ancestors().find(|n| n.has_attribute(AId::FontStretch)) {
         match n.attribute(AId::FontStretch).unwrap_or("") {
             "narrower" | "condensed" => FontStretch::Condensed,
@@ -613,7 +626,23 @@ fn conv_font_stretch(node: SvgNode) -> FontStretch {
             "wider" | "expanded" => FontStretch::Expanded,
             "extra-expanded" => FontStretch::ExtraExpanded,
             "ultra-expanded" => FontStretch::UltraExpanded,
-            _ => FontStretch::Normal,
+            other if !modern => {
+                let _ = other;
+                FontStretch::Normal
+            }
+            other => match other.strip_suffix('%').and_then(|n| n.trim().parse::<f32>().ok()) {
+                // CSS Fonts 4: a percentage, the nearest of the named widths.
+                Some(p) if p < 56.25 => FontStretch::UltraCondensed,
+                Some(p) if p < 68.75 => FontStretch::ExtraCondensed,
+                Some(p) if p < 81.25 => FontStretch::Condensed,
+                Some(p) if p < 93.75 => FontStretch::SemiCondensed,
+                Some(p) if p < 106.25 => FontStretch::Normal,
+                Some(p) if p < 118.75 => FontStretch::SemiExpanded,
+                Some(p) if p < 137.5 => FontStretch::Expanded,
+                Some(p) if p < 175.0 => FontStretch::ExtraExpanded,
+                Some(_) => FontStretch::UltraExpanded,
+                None => FontStretch::Normal,
+            },
         }
     } else {
         FontStretch::Normal
@@ -922,4 +951,280 @@ fn convert_writing_mode(text_node: SvgNode) -> WritingMode {
     } else {
         WritingMode::LeftToRight
     }
+}
+
+/// The OpenType features that `font-feature-settings` and the `font-variant-*` properties ask for,
+/// the settings last so they win.
+fn font_features(node: SvgNode) -> Vec<([u8; 4], u32)> {
+    let mut out = Vec::new();
+
+    for aid in [
+        AId::FontVariant,
+        AId::FontVariantCaps,
+        AId::FontVariantLigatures,
+        AId::FontVariantNumeric,
+        AId::FontVariantEastAsian,
+        AId::FontVariantPosition,
+    ] {
+        if let Some(value) = node.find_attribute::<&str>(aid) {
+            for token in value.split_whitespace() {
+                variant_token(token, &mut out);
+            }
+        }
+    }
+
+    if let Some(value) = node.find_attribute::<&str>(AId::FontFeatureSettings) {
+        feature_settings(value, &mut out);
+    }
+
+    out
+}
+
+/// One keyword of a `font-variant-*` property.
+fn variant_token(token: &str, out: &mut Vec<([u8; 4], u32)>) {
+    let mut set = |tags: &[&[u8; 4]], value: u32| {
+        for tag in tags {
+            out.push((**tag, value));
+        }
+    };
+
+    match token {
+        // Caps.
+        "small-caps" => set(&[b"smcp"], 1),
+        "all-small-caps" => set(&[b"smcp", b"c2sc"], 1),
+        "petite-caps" => set(&[b"pcap"], 1),
+        "all-petite-caps" => set(&[b"pcap", b"c2pc"], 1),
+        "unicase" => set(&[b"unic"], 1),
+        "titling-caps" => set(&[b"titl"], 1),
+        // Ligatures.
+        "none" => set(&[b"liga", b"clig", b"dlig", b"hlig", b"calt"], 0),
+        "common-ligatures" => set(&[b"liga", b"clig"], 1),
+        "no-common-ligatures" => set(&[b"liga", b"clig"], 0),
+        "discretionary-ligatures" => set(&[b"dlig"], 1),
+        "no-discretionary-ligatures" => set(&[b"dlig"], 0),
+        "historical-ligatures" => set(&[b"hlig"], 1),
+        "no-historical-ligatures" => set(&[b"hlig"], 0),
+        "contextual" => set(&[b"calt"], 1),
+        "no-contextual" => set(&[b"calt"], 0),
+        // Numbers.
+        "lining-nums" => set(&[b"lnum"], 1),
+        "oldstyle-nums" => set(&[b"onum"], 1),
+        "proportional-nums" => set(&[b"pnum"], 1),
+        "tabular-nums" => set(&[b"tnum"], 1),
+        "diagonal-fractions" => set(&[b"frac"], 1),
+        "stacked-fractions" => set(&[b"afrc"], 1),
+        "ordinal" => set(&[b"ordn"], 1),
+        "slashed-zero" => set(&[b"zero"], 1),
+        // East Asian forms.
+        "jis78" => set(&[b"jp78"], 1),
+        "jis83" => set(&[b"jp83"], 1),
+        "jis90" => set(&[b"jp90"], 1),
+        "jis04" => set(&[b"jp04"], 1),
+        "simplified" => set(&[b"smpl"], 1),
+        "traditional" => set(&[b"trad"], 1),
+        "full-width" => set(&[b"fwid"], 1),
+        "proportional-width" => set(&[b"pwid"], 1),
+        "ruby" => set(&[b"ruby"], 1),
+        // Position.
+        "sub" => set(&[b"subs"], 1),
+        "super" => set(&[b"sups"], 1),
+        _ => {}
+    }
+}
+
+/// `font-feature-settings`: `"liga" 0, "ss01", 'smcp' on`.
+fn feature_settings(value: &str, out: &mut Vec<([u8; 4], u32)>) {
+    for item in value.split(',') {
+        let item = item.trim();
+        let quote = match item.chars().next() {
+            Some(q @ ('"' | '\'')) => q,
+            _ => continue,
+        };
+        let rest = &item[1..];
+        let Some(end) = rest.find(quote) else {
+            continue;
+        };
+        let tag = &rest[..end];
+        if tag.len() != 4 || !tag.is_ascii() {
+            continue;
+        }
+        let value = match rest[end + 1..].trim() {
+            "" | "on" => 1,
+            "off" => 0,
+            n => match n.parse::<u32>() {
+                Ok(n) => n,
+                Err(_) => continue,
+            },
+        };
+        let bytes = tag.as_bytes();
+        out.push(([bytes[0], bytes[1], bytes[2], bytes[3]], value));
+    }
+}
+
+/// The same outline run from its end to its start, every subpath on its own.
+fn reverse_path(path: &tiny_skia_path::Path) -> Option<tiny_skia_path::Path> {
+    use tiny_skia_path::{PathBuilder, PathSegment, Point};
+
+    enum Seg {
+        Line,
+        Quad(Point),
+        Cubic(Point, Point),
+    }
+
+    struct Sub {
+        start: Point,
+        points: Vec<Point>,
+        segs: Vec<Seg>,
+        closed: bool,
+    }
+
+    let mut subs: Vec<Sub> = Vec::new();
+    for segment in path.segments() {
+        match segment {
+            PathSegment::MoveTo(p) => subs.push(Sub {
+                start: p,
+                points: vec![p],
+                segs: Vec::new(),
+                closed: false,
+            }),
+            PathSegment::LineTo(p) => {
+                let sub = subs.last_mut()?;
+                sub.points.push(p);
+                sub.segs.push(Seg::Line);
+            }
+            PathSegment::QuadTo(c, p) => {
+                let sub = subs.last_mut()?;
+                sub.points.push(p);
+                sub.segs.push(Seg::Quad(c));
+            }
+            PathSegment::CubicTo(c1, c2, p) => {
+                let sub = subs.last_mut()?;
+                sub.points.push(p);
+                sub.segs.push(Seg::Cubic(c1, c2));
+            }
+            PathSegment::Close => {
+                let sub = subs.last_mut()?;
+                if sub.points.last() != Some(&sub.start) {
+                    sub.points.push(sub.start);
+                    sub.segs.push(Seg::Line);
+                }
+                sub.closed = true;
+            }
+        }
+    }
+
+    // The subpaths run last to first as well.
+    let mut pb = PathBuilder::new();
+    for sub in subs.iter().rev() {
+        let end = *sub.points.last()?;
+        pb.move_to(end.x, end.y);
+        for (i, seg) in sub.segs.iter().enumerate().rev() {
+            let prev = sub.points[i];
+            match seg {
+                Seg::Line => pb.line_to(prev.x, prev.y),
+                Seg::Quad(c) => pb.quad_to(c.x, c.y, prev.x, prev.y),
+                Seg::Cubic(c1, c2) => pb.cubic_to(c2.x, c2.y, c1.x, c1.y, prev.x, prev.y),
+            }
+        }
+        if sub.closed {
+            pb.close();
+        }
+    }
+    pb.finish()
+}
+
+/// The metrics of the root element's font as fractions of the font size: `[ex, ch, lh]`, the x-height, the advance of `0` and the
+/// line height `normal`. Browsers resolve the units `ex`, `ch` and `lh` with them; upstream takes half and half an `em` and
+/// 1.2 `em`. Read from the root's `font-family` and `font-weight` (attribute or `style`), with the font resolver given to
+/// `resolvers`; `None` when no font is found, and then the guesses stay.
+pub(crate) fn root_font_ratios(
+    doc: &roxmltree::Document,
+    opt: &Options,
+    resolvers: &crate::Resolvers,
+) -> Option<[f32; 3]> {
+    use skrifa::MetadataProvider;
+
+    if !uses_font_units(doc) {
+        return None;
+    }
+
+    let root = doc.root_element();
+    let declared = |name: &str| -> Option<String> {
+        let mut value = root.attribute(name).map(|v| v.to_string());
+        if let Some(style) = root.attribute("style") {
+            for part in style.split(';') {
+                if let Some((key, v)) = part.split_once(':') {
+                    if key.trim() == name {
+                        value = Some(v.trim().to_string());
+                    }
+                }
+            }
+        }
+        value
+    };
+
+    let mut families = declared("font-family")
+        .and_then(|v| parse_font_families(&v).ok())
+        .unwrap_or_default();
+    if families.is_empty() {
+        families.push(FontFamily::Named(opt.font_family.clone()));
+    }
+    let weight = match declared("font-weight").as_deref() {
+        Some("bold") => 700.0,
+        Some(v) => v
+            .parse::<f32>()
+            .ok()
+            .filter(|w| (1.0..=1000.0).contains(w))
+            .unwrap_or(400.0),
+        None => 400.0,
+    };
+    let font = Font {
+        families,
+        style: FontStyle::Normal,
+        stretch: FontStretch::Normal,
+        weight: weight.round() as u16,
+        variations: Vec::new(),
+    };
+
+    let key = resolvers.font.select_font(&font)?;
+    let font_data = resolvers.font.load(key)?;
+    let face = skrifa::FontRef::from_index(font_data.as_bytes(), font_data.index).ok()?;
+    let size = skrifa::prelude::Size::unscaled();
+    let location = skrifa::instance::LocationRef::default();
+    let metrics = face.metrics(size, location);
+    let upem = metrics.units_per_em as f32;
+    if upem <= 0.0 {
+        return None;
+    }
+    let ex = metrics.x_height.filter(|v| *v > 0.0).map_or(0.5, |v| v / upem);
+    let ch = face
+        .charmap()
+        .map('0')
+        .and_then(|g| face.glyph_metrics(size, location).advance_width(g))
+        .filter(|v| *v > 0.0)
+        .map_or(0.5, |v| v / upem);
+    let line = metrics.ascent - metrics.descent + metrics.leading;
+    let lh = if line > 0.0 { line / upem } else { 1.2 };
+    Some([ex, ch, lh])
+}
+
+/// Whether any attribute or style sheet of the document holds a length in `ex`, `ch`, `lh` or `rlh`.
+fn uses_font_units(doc: &roxmltree::Document) -> bool {
+    fn has_unit(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        (1..bytes.len()).any(|i| {
+            let before = bytes[i - 1];
+            (before.is_ascii_digit() || before == b'.')
+                && ["ex", "ch", "lh", "rlh"].iter().any(|unit| {
+                    bytes[i..].starts_with(unit.as_bytes())
+                        && !bytes
+                            .get(i + unit.len())
+                            .is_some_and(|c| c.is_ascii_alphanumeric())
+                })
+        })
+    }
+    doc.descendants().any(|n| {
+        (n.is_element() && n.attributes().any(|a| has_unit(a.value())))
+            || (n.is_text() && n.text().is_some_and(has_unit))
+    })
 }

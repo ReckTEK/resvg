@@ -46,6 +46,17 @@ pub(crate) fn convert(
         None => return Ok(Vec::new()),
     };
 
+    // `blur()` wants a unit on its length; one without makes the whole value invalid, and an invalid `filter` is as if there were
+    // none (browsers; upstream reads the bare number as pixels). `drop-shadow()` takes bare numbers in browsers too.
+    if state.opt.modern_units {
+        let bare_blur = svgtypes::FilterValueListParser::from(value).flatten().any(|func| {
+            matches!(func, svgtypes::FilterValue::Blur(l) if l.unit == svgtypes::LengthUnit::None && l.number != 0.0)
+        });
+        if bare_blur {
+            return Ok(Vec::new());
+        }
+    }
+
     let mut has_invalid_urls = false;
     let mut filters = Vec::new();
 
@@ -96,7 +107,9 @@ pub(crate) fn convert(
                     } else {
                         has_invalid_urls = true;
                     }
-                } else {
+                } else if !state.opt.modern_units {
+                    // Filter Effects: a reference that finds nothing draws the element as if it had no filter.
+                    // Left to upstream (the element is not drawn) unless `modern_units` is set.
                     has_invalid_urls = true;
                 }
 
@@ -130,6 +143,7 @@ pub(crate) fn convert(
         filters.push(Arc::new(Filter {
             id: cache.gen_filter_id(),
             filter,
+            modern: state.opt.modern_units,
         }));
     }
 
@@ -150,8 +164,29 @@ fn convert_url(
     object_bbox: Option<NonZeroRect>,
     cache: &mut converter::Cache,
 ) -> Result<Option<Arc<Filter>>, ()> {
-    let units = convert_units(node, AId::FilterUnits, Units::ObjectBoundingBox);
-    let primitive_units = convert_units(node, AId::PrimitiveUnits, Units::UserSpaceOnUse);
+    // Browsers dropped `href` on `filter` (Filter Effects Level 1 removed it): with `modern_units` only the element's own
+    // attributes and children count.
+    let modern = state.opt.modern_units;
+    let units = if modern {
+        node.attribute(AId::FilterUnits)
+            .unwrap_or(Units::ObjectBoundingBox)
+    } else {
+        convert_units(node, AId::FilterUnits, Units::ObjectBoundingBox)
+    };
+    let primitive_units = if modern {
+        node.attribute(AId::PrimitiveUnits)
+            .unwrap_or(Units::UserSpaceOnUse)
+    } else {
+        convert_units(node, AId::PrimitiveUnits, Units::UserSpaceOnUse)
+    };
+    let resolve_number =
+        |node: SvgNode, name: AId, units: Units, state: &converter::State, def: Length| {
+            if modern {
+                node.convert_length(name, units, state, def)
+            } else {
+                resolve_number(node, name, units, state, def)
+            }
+        };
 
     // Check if this element was already converted.
     //
@@ -214,7 +249,11 @@ fn convert_url(
         }
     }
 
-    let node_with_primitives = match find_filter_with_primitives(node) {
+    let node_with_primitives = match if modern {
+        node.has_children().then_some(node)
+    } else {
+        find_filter_with_primitives(node)
+    } {
         Some(v) => v,
         None => return Err(()),
     };
@@ -237,7 +276,11 @@ fn convert_url(
     }
     let id_copy = id.get().to_string();
 
-    let filter = Arc::new(Filter { id, filter });
+    let filter = Arc::new(Filter {
+        id,
+        filter,
+        modern: state.opt.modern_units,
+    });
 
     cache.filters.insert(id_copy, filter.clone());
 
@@ -281,6 +324,12 @@ fn collect_children(
         (Units::UserSpaceOnUse, _) => None,
     };
     let scale = bbox.map_or(Size::from_wh(1.0, 1.0).unwrap(), |bbox| bbox.size());
+    let modern = state.opt.modern_units;
+    let light_box = if units == Units::ObjectBoundingBox && modern {
+        object_bbox
+    } else {
+        None
+    };
 
     for child in filter.children() {
         let tag_name = match child.tag_name() {
@@ -301,13 +350,13 @@ fn collect_children(
             EId::FeImage => convert_image(child, subregion, filter_region, state, cache),
             EId::FeComponentTransfer => convert_component_transfer(child, &results),
             EId::FeColorMatrix => convert_color_matrix(child, &results),
-            EId::FeConvolveMatrix => convert_convolve_matrix(child, &results),
+            EId::FeConvolveMatrix => convert_convolve_matrix(child, &results, modern),
             EId::FeMorphology => convert_morphology(child, scale, &results),
             EId::FeDisplacementMap => convert_displacement_map(child, scale, &results),
             EId::FeTurbulence => convert_turbulence(child),
-            EId::FeDiffuseLighting => convert_diffuse_lighting(child, &results)
+            EId::FeDiffuseLighting => convert_diffuse_lighting(child, &results, light_box, modern)
                 .unwrap_or_else(|| transparent_black(child, &results)),
-            EId::FeSpecularLighting => convert_specular_lighting(child, &results)
+            EId::FeSpecularLighting => convert_specular_lighting(child, &results, light_box, modern)
                 .unwrap_or_else(|| transparent_black(child, &results)),
             tag_name => {
                 log::warn!("'{}' is not a valid filter primitive. Skipped.", tag_name);
@@ -528,7 +577,7 @@ fn convert_composite(fe: SvgNode, results: &[Option<&str>]) -> Node<Group> {
     )
 }
 
-fn convert_convolve_matrix(fe: SvgNode, results: &[Option<&str>]) -> Node<Group> {
+fn convert_convolve_matrix(fe: SvgNode, results: &[Option<&str>], modern: bool) -> Node<Group> {
     let (order_x, order_y) = match convert_number_optional_number(fe, AId::Order) {
         Some((x, y)) if x >= 1.0 && y >= 1.0 => (x as u32, y as u32),
         _ => (3, 3),
@@ -541,11 +590,16 @@ fn convert_convolve_matrix(fe: SvgNode, results: &[Option<&str>]) -> Node<Group>
         _ => EdgeMode::Duplicate,
     };
 
+    // A `divisor` of 0 means the default, the sum of the kernel (Filter Effects); upstream refuses the primitive.
+    let divisor = fe
+        .attribute::<f32>(AId::Divisor)
+        .filter(|d| !(modern && *d == 0.0));
+
     let convolve = ConvolveMatrix {
         order_x,
         order_y,
         kernel: fe.attribute(AId::KernelMatrix).unwrap_or_default(),
-        divisor: fe.attribute(AId::Divisor),
+        divisor,
         bias: fe.attribute(AId::Bias).unwrap_or(0.0),
         target_x: fe
             .attribute::<f32>(AId::TargetX)
@@ -728,8 +782,13 @@ fn convert_image_inner(
     Some(root)
 }
 
-fn convert_diffuse_lighting(fe: SvgNode, results: &[Option<&str>]) -> Option<Node<Group>> {
-    let light_source = convert_light_source(fe)?;
+fn convert_diffuse_lighting(
+    fe: SvgNode,
+    results: &[Option<&str>],
+    light_box: Option<NonZeroRect>,
+    modern: bool,
+) -> Option<Node<Group>> {
+    let light_source = convert_light_source(fe, light_box, modern)?;
     let lighting = DiffuseLighting {
         surface_scale: fe.attribute(AId::SurfaceScale).unwrap_or(1.0),
         diffuse_constant: fe.attribute(AId::DiffuseConstant).unwrap_or(1.0),
@@ -741,13 +800,25 @@ fn convert_diffuse_lighting(fe: SvgNode, results: &[Option<&str>]) -> Option<Nod
     Some(Node::new(Primitive::DiffuseLighting(lighting), [input]))
 }
 
-fn convert_specular_lighting(fe: SvgNode, results: &[Option<&str>]) -> Option<Node<Group>> {
-    let light_source = convert_light_source(fe)?;
+fn convert_specular_lighting(
+    fe: SvgNode,
+    results: &[Option<&str>],
+    light_box: Option<NonZeroRect>,
+    modern: bool,
+) -> Option<Node<Group>> {
+    let light_source = convert_light_source(fe, light_box, modern)?;
+
+    let specular_exponent = fe.attribute(AId::SpecularExponent).unwrap_or(1.0);
+    let specular_exponent = if modern {
+        crate::f32_bound(1.0, specular_exponent, 128.0)
+    } else {
+        specular_exponent
+    };
 
     let lighting = SpecularLighting {
         surface_scale: fe.attribute(AId::SurfaceScale).unwrap_or(1.0),
         specular_constant: fe.attribute(AId::SpecularConstant).unwrap_or(1.0),
-        specular_exponent: fe.attribute(AId::SpecularExponent).unwrap_or(1.0),
+        specular_exponent,
         kernel_unit_length: None,
         lighting_color: convert_lighting_color(fe),
         light_source,
@@ -770,8 +841,22 @@ fn convert_color(color: svgtypes::Color) -> filtra_types::Color {
     filtra_types::Color::new(r, g, b, a)
 }
 
+/// `light_box` is the bounding box of the element when `primitiveUnits` is `objectBoundingBox` and `modern_units` is set: the light
+/// then sits at fractions of the box (and its `z` is a fraction of the box's diagonal, `sqrt((w^2 + h^2) / 2)`), as browsers place it.
 #[inline(never)]
-fn convert_light_source(parent: SvgNode) -> Option<LightSource> {
+fn convert_light_source(
+    parent: SvgNode,
+    light_box: Option<NonZeroRect>,
+    modern: bool,
+) -> Option<LightSource> {
+    let place = |x: f32, y: f32, z: f32| match light_box {
+        Some(b) => (
+            b.x() + x * b.width(),
+            b.y() + y * b.height(),
+            z * ((b.width() * b.width() + b.height() * b.height()) / 2.0).sqrt(),
+        ),
+        None => (x, y, z),
+    };
     let child = parent.children().find(|n| {
         matches!(
             n.tag_name(),
@@ -784,21 +869,46 @@ fn convert_light_source(parent: SvgNode) -> Option<LightSource> {
             azimuth: child.attribute(AId::Azimuth).unwrap_or(0.0),
             elevation: child.attribute(AId::Elevation).unwrap_or(0.0),
         })),
-        Some(EId::FePointLight) => Some(LightSource::Point(PointLight {
-            x: child.attribute(AId::X).unwrap_or(0.0),
-            y: child.attribute(AId::Y).unwrap_or(0.0),
-            z: child.attribute(AId::Z).unwrap_or(0.0),
-        })),
-        Some(EId::FeSpotLight) => Some(LightSource::Spot(SpotLight {
-            x: child.attribute(AId::X).unwrap_or(0.0),
-            y: child.attribute(AId::Y).unwrap_or(0.0),
-            z: child.attribute(AId::Z).unwrap_or(0.0),
-            points_at_x: child.attribute(AId::PointsAtX).unwrap_or(0.0),
-            points_at_y: child.attribute(AId::PointsAtY).unwrap_or(0.0),
-            points_at_z: child.attribute(AId::PointsAtZ).unwrap_or(0.0),
-            specular_exponent: child.attribute(AId::SpecularExponent).unwrap_or(1.0),
-            limiting_cone_angle: child.attribute(AId::LimitingConeAngle),
-        })),
+        Some(EId::FePointLight) => {
+            let (x, y, z) = place(
+                child.attribute(AId::X).unwrap_or(0.0),
+                child.attribute(AId::Y).unwrap_or(0.0),
+                child.attribute(AId::Z).unwrap_or(0.0),
+            );
+            Some(LightSource::Point(PointLight { x, y, z }))
+        }
+        Some(EId::FeSpotLight) => {
+            let specular_exponent = child.attribute(AId::SpecularExponent).unwrap_or(1.0);
+            let specular_exponent = if modern {
+                // Browsers clamp the spot light's exponent into 1..128 as they do the lighting's.
+                crate::f32_bound(1.0, specular_exponent, 128.0)
+            } else {
+                specular_exponent
+            };
+            let (x, y, z) = place(
+                child.attribute(AId::X).unwrap_or(0.0),
+                child.attribute(AId::Y).unwrap_or(0.0),
+                child.attribute(AId::Z).unwrap_or(0.0),
+            );
+            let (points_at_x, points_at_y, points_at_z) = place(
+                child.attribute(AId::PointsAtX).unwrap_or(0.0),
+                child.attribute(AId::PointsAtY).unwrap_or(0.0),
+                child.attribute(AId::PointsAtZ).unwrap_or(0.0),
+            );
+            Some(LightSource::Spot(SpotLight {
+                x,
+                y,
+                z,
+                points_at_x,
+                points_at_y,
+                points_at_z,
+                specular_exponent,
+                // A cone angle of 0 is no cone at all in browsers (and so with `modern_units`); upstream lights nothing then.
+                limiting_cone_angle: child
+                    .attribute::<f32>(AId::LimitingConeAngle)
+                    .filter(|a| !(modern && *a == 0.0)),
+            }))
+        }
         _ => None,
     }
 }

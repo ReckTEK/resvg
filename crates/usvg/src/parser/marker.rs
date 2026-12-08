@@ -27,7 +27,18 @@ fn same_point(a: Point, b: Point) -> bool {
     a.x.approx_eq_ulps(&b.x, 4) && a.y.approx_eq_ulps(&b.y, 4)
 }
 
-pub(crate) fn is_valid(node: SvgNode) -> bool {
+pub(crate) fn is_valid(node: SvgNode, modern: bool) -> bool {
+    // Browsers draw markers on `path`, `line`, `polyline` and `polygon` only, not on `rect`, `circle` and `ellipse` (which SVG 2
+    // would allow). Upstream draws them on every shape.
+    if modern
+        && !matches!(
+            node.tag_name(),
+            Some(EId::Path | EId::Line | EId::Polyline | EId::Polygon)
+        )
+    {
+        return false;
+    }
+
     // `marker-*` attributes cannot be set on shapes inside a `clipPath`.
     if node
         .ancestors()
@@ -378,7 +389,7 @@ fn calc_angle((a, b): (Point, Point), (c, d): (Point, Point)) -> f32 {
     }
 
     fn vector_angle(vx: f32, vy: f32) -> f32 {
-        let rad = vy.atan2(vx);
+        let rad = libm::atan2f(vy, vx);
         if rad.is_nan() { 0.0 } else { normalize(rad) }
     }
 

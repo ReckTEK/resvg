@@ -101,6 +101,25 @@ pub struct Options {
     /// The maximum nesting allowed while parsing. If this limit is exceeded,
     /// the parser will return an error.
     pub max_depth: u32,
+
+    /// Whether the viewer asks for a dark appearance (`prefers-color-scheme: dark`
+    /// and `light-dark()`).
+    ///
+    /// Default: `false`
+    pub prefers_dark: bool,
+
+    /// Whether CSS units (`rem`, `vw`, `vh`, `vmin`, `vmax`, `ch`, `lh`, `rlh`, `Q`)
+    /// and `calc()` expressions are resolved into pixels.
+    ///
+    /// Default: `false`
+    pub modern_units: bool,
+
+    /// Maximum number of elements in the parsed document, counting `<use>` expansion.
+    /// Past this, parsing stops with [`Error::ElementsLimitReached`](crate::Error::ElementsLimitReached)
+    /// before allocating the rest.
+    ///
+    /// Default: `None` (1,000,000)
+    pub max_nodes: Option<u32>,
 }
 
 impl Default for Options {
@@ -118,6 +137,9 @@ impl Default for Options {
             default_size: Size::from_wh(100.0, 100.0).unwrap(),
             style_sheet: None,
             max_depth: DEFAULT_MAX_DEPTH,
+            prefers_dark: false,
+            modern_units: false,
+            max_nodes: None,
         }
     }
 }

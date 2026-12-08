@@ -66,18 +66,48 @@ pub(crate) fn convert(
         .unwrap_or(use_state.view_box);
 
         new_ts = new_ts.pre_translate(symbol_x, symbol_y);
-        if let Some(ts) = viewbox_transform(child, width, height) {
+
+        // SVG 2: a `symbol` has a `transform`; it sits between the `use` position and the viewBox mapping, as on an inner `svg`.
+        let mut symbol_ts = Transform::default();
+        if state.opt.modern_units && child.has_attribute(AId::Transform) {
+            symbol_ts = child.resolve_transform(AId::Transform, &use_state);
+            new_ts = new_ts.pre_concat(symbol_ts);
+        }
+
+        let vb_ts = viewbox_transform(child, width, height);
+        if let Some(ts) = vb_ts {
             new_ts = new_ts.pre_concat(ts);
         }
 
+        // SVG 2: the `refX` and `refY` of a `symbol` is the point of the symbol that lands on the
+        // `use`'s position, in the symbol's own coordinates.
+        // The viewport moves with the content, so the clip does too.
+        let mut ref_shift = (0.0, 0.0);
+        if state.opt.modern_units && (child.has_attribute(AId::RefX) || child.has_attribute(AId::RefY)) {
+            let ref_x = child.convert_user_length(AId::RefX, &use_state, Length::zero());
+            let ref_y = child.convert_user_length(AId::RefY, &use_state, Length::zero());
+            let scale = vb_ts.unwrap_or_default();
+            ref_shift = (-ref_x * scale.sx, -ref_y * scale.sy);
+            new_ts = new_ts.pre_translate(-ref_x, -ref_y);
+        }
+
         let clip_rect = if clips_content(child) {
-            NonZeroRect::from_xywh(x + symbol_x, y + symbol_y, width, height)
+            NonZeroRect::from_xywh(
+                x + symbol_x + ref_shift.0,
+                y + symbol_y + ref_shift.1,
+                width,
+                height,
+            )
         } else {
             None
         };
 
         if let Some(clip_rect) = clip_rect {
-            let mut g = clip_element(node, clip_rect, orig_ts, &use_state, cache);
+            let pivot = (x + symbol_x, y + symbol_y);
+            let clip_ts = Transform::from_translate(pivot.0, pivot.1)
+                .pre_concat(symbol_ts)
+                .pre_translate(-pivot.0, -pivot.1);
+            let mut g = clip_element(node, clip_rect, orig_ts, clip_ts, &use_state, cache);
             g.abs_transform = parent.abs_transform;
 
             // Make group for `use`.
@@ -183,7 +213,7 @@ pub(crate) fn convert_svg(
     };
 
     if let Some(clip_rect) = get_clip_rect(node, x, y, w, h, state) {
-        let mut g = clip_element(node, clip_rect, orig_ts, state, cache);
+        let mut g = clip_element(node, clip_rect, orig_ts, Transform::default(), state, cache);
         g.abs_transform = parent.abs_transform.pre_concat(orig_ts);
         convert_children(node, new_ts, &new_state, cache, false, &mut g);
         parent.children.push(Node::Group(Box::new(g)));
@@ -197,6 +227,7 @@ fn clip_element(
     node: SvgNode,
     clip_rect: NonZeroRect,
     transform: Transform,
+    clip_transform: Transform,
     state: &converter::State,
     cache: &mut converter::Cache,
 ) -> Group {
@@ -221,6 +252,7 @@ fn clip_element(
     // </g>
 
     let mut clip_path = crate::ClipPath::empty(cache.gen_clip_path_id());
+    clip_path.transform = clip_transform;
 
     let mut path = Path::new_simple(Arc::new(tiny_skia_path::PathBuilder::from_rect(
         clip_rect.to_rect(),

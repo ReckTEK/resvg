@@ -1555,6 +1555,32 @@ pub enum ImageKind {
     WEBP(Arc<Vec<u8>>),
     /// A preprocessed SVG tree. Can be rendered as is.
     SVG(Tree),
+    /// Pixels the caller has already decoded. Drawn as is, without decoding again
+    /// on every render, and without any of the raster decoder features.
+    Decoded(Arc<DecodedImage>),
+}
+
+/// An image the caller has already decoded.
+///
+/// Produced by an [`ImageHrefResolver`](crate::ImageHrefResolver) and held by
+/// [`ImageKind::Decoded`], so the renderer never decodes it.
+#[derive(Clone, Debug)]
+pub struct DecodedImage {
+    /// Width in pixels. Must not be zero.
+    pub width: u32,
+    /// Height in pixels. Must not be zero.
+    pub height: u32,
+    /// `width * height * 4` bytes of RGBA, premultiplied alpha, rows tightly packed.
+    pub pixels: Arc<[u8]>,
+}
+
+impl DecodedImage {
+    /// Checks that the size is not zero and that `pixels` is exactly `width * height * 4` bytes.
+    pub fn is_valid(&self) -> bool {
+        self.width != 0
+            && self.height != 0
+            && (self.width as u64) * (self.height as u64) * 4 == self.pixels.len() as u64
+    }
 }
 
 impl ImageKind {
@@ -1568,6 +1594,11 @@ impl ImageKind {
                 .and_then(|size| Size::from_wh(size.width as f32, size.height as f32))
                 .log_none(|| log::warn!("Image has an invalid size. Skipped.")),
             ImageKind::SVG(svg) => Some(svg.size),
+            ImageKind::Decoded(image) => image
+                .is_valid()
+                .then(|| Size::from_wh(image.width as f32, image.height as f32))
+                .flatten()
+                .log_none(|| log::warn!("Decoded image has an invalid size. Skipped.")),
         }
     }
 }
@@ -1580,6 +1611,7 @@ impl std::fmt::Debug for ImageKind {
             ImageKind::GIF(_) => f.write_str("ImageKind::GIF(..)"),
             ImageKind::WEBP(_) => f.write_str("ImageKind::WEBP(..)"),
             ImageKind::SVG(_) => f.write_str("ImageKind::SVG(..)"),
+            ImageKind::Decoded(_) => f.write_str("ImageKind::Decoded(..)"),
         }
     }
 }
@@ -1762,6 +1794,15 @@ impl Tree {
     #[cfg(feature = "text")]
     pub fn font(&self, key: crate::FontKey) -> Option<&crate::FontData> {
         self.fonts.get(&key)
+    }
+
+    /// Drops the fonts kept by the tree.
+    ///
+    /// Text is already flattened to paths when the tree is built, and rendering never reads the font data, so a host
+    /// that only draws the tree can release the fonts right after opening it. [`Tree::font`] then returns `None`.
+    #[cfg(feature = "text")]
+    pub fn release_fonts(&mut self) {
+        self.fonts.clear();
     }
 
     pub(crate) fn collect_paint_servers(&mut self) {

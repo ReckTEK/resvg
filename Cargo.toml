@@ -21,3 +21,8 @@ lto = true
 codegen-units = 1
 strip = true
 incremental = false
+
+# The fork of tiny-skia sits beside this one as a submodule of Tessera.
+[patch.crates-io]
+tiny-skia = { path = "../tiny-skia" }
+tiny-skia-path = { path = "../tiny-skia/path" }

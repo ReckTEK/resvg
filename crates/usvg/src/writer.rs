@@ -1023,6 +1023,11 @@ impl XmlWriterExt for XmlWriter {
                 svg_string = tree.to_string(&WriteOptions::default());
                 ("svg+xml", svg_string.as_bytes())
             }
+            ImageKind::Decoded(_) => {
+                // There is no encoder here: pixels the caller decoded cannot be written back.
+                log::warn!("A decoded image cannot be written as SVG. Skipped.");
+                return;
+            }
         };
 
         self.write_attribute_raw("xlink:href", |buf| {

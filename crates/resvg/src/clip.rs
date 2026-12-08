@@ -1,30 +1,31 @@
 // Copyright 2019 the Resvg Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use crate::render::Context;
+use crate::render::{Context, Layer};
 
-pub fn apply(
-    clip: &usvg::ClipPath,
-    transform: tiny_skia::Transform,
-    pixmap: &mut tiny_skia::Pixmap,
-) {
-    let mut clip_pixmap = tiny_skia::Pixmap::new(pixmap.width(), pixmap.height()).unwrap();
-    clip_pixmap.fill(tiny_skia::Color::BLACK);
+pub(crate) fn apply(clip: &usvg::ClipPath, transform: tiny_skia::Transform, layer: &mut Layer) {
+    let Some(mut clip_layer) = Layer::new(layer.window, layer.canvas) else {
+        return;
+    };
+    clip_layer.pixmap.fill(tiny_skia::Color::BLACK);
 
-    draw_children(
-        clip.root(),
-        tiny_skia::BlendMode::Clear,
-        transform.pre_concat(clip.transform()),
-        &mut clip_pixmap.as_mut(),
-    );
-
-    if let Some(clip) = clip.clip_path() {
-        apply(clip, transform, pixmap);
+    if let Some(mut target) = clip_layer.as_mut() {
+        draw_children(
+            clip.root(),
+            tiny_skia::BlendMode::Clear,
+            transform.pre_concat(clip.transform()),
+            &mut target,
+        );
     }
 
-    let mut mask = tiny_skia::Mask::from_pixmap(clip_pixmap.as_ref(), tiny_skia::MaskType::Alpha);
+    if let Some(clip) = clip.clip_path() {
+        apply(clip, transform, layer);
+    }
+
+    let mut mask =
+        tiny_skia::Mask::from_pixmap(clip_layer.pixmap.as_ref(), tiny_skia::MaskType::Alpha);
     mask.invert();
-    pixmap.apply_mask(&mask);
+    layer.pixmap.apply_mask(&mask);
 }
 
 fn draw_children(
@@ -41,10 +42,9 @@ fn draw_children(
                 }
 
                 // We could use any values here. They will not be used anyway.
-                let ctx = Context {
-                    max_bbox: tiny_skia::IntRect::from_xywh(0, 0, 1, 1).unwrap(),
-                    needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, 1, 1).unwrap(),
-                };
+                let cache = crate::render::RenderCache::default();
+                let unit = tiny_skia::IntRect::from_xywh(0, 0, 1, 1).unwrap();
+                let ctx = Context::new(unit, unit, u64::MAX, &cache);
 
                 crate::path::fill_path(path, mode, &ctx, transform, pixmap);
             }
@@ -74,22 +74,23 @@ fn clip_group(
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::PixmapMut,
 ) -> Option<()> {
-    let mut clip_pixmap = tiny_skia::Pixmap::new(pixmap.width(), pixmap.height()).unwrap();
+    let mut clip_layer = Layer::like(pixmap)?;
 
     draw_children(
         children,
         tiny_skia::BlendMode::SourceOver,
         transform,
-        &mut clip_pixmap.as_mut(),
+        &mut clip_layer.as_mut()?,
     );
-    apply(clip, transform, &mut clip_pixmap);
+    apply(clip, transform, &mut clip_layer);
 
+    let window = clip_layer.window;
     let mut paint = tiny_skia::PixmapPaint::default();
     paint.blend_mode = tiny_skia::BlendMode::Xor;
     pixmap.draw_pixmap(
-        0,
-        0,
-        clip_pixmap.as_ref(),
+        window.x(),
+        window.y(),
+        clip_layer.pixmap.as_ref(),
         &paint,
         tiny_skia::Transform::identity(),
         None,

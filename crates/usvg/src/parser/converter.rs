@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::Arc;
 
 use svgtypes::{Length, LengthUnit as Unit, PaintOrderKind, TransformOrigin};
@@ -239,7 +238,7 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
             None => return true,
         };
 
-        let ts = match svgtypes::Transform::from_str(attr) {
+        let ts = match super::portable::parse_transform(attr) {
             Ok(v) => v,
             Err(_) => return true,
         };
@@ -722,6 +721,7 @@ pub(crate) fn convert_group(
     };
 
     let abs_transform = parent.abs_transform.pre_concat(transform);
+    let mut transform = transform;
     let mut g = Group {
         id,
         transform,
@@ -735,21 +735,79 @@ pub(crate) fn convert_group(
         is_context_element: false,
         ..Group::empty()
     };
-    collect_children(cache, &mut g);
+    // `transform-box`: with the box of the element's own shape (`fill-box`, `stroke-box`) the
+    // origin of the transform is known only once the children are. Convert them once to measure,
+    // then again under the final transform. Nested boxes would double the work at each level, so
+    // past `MAX_BOX_DEPTH` levels the box is the view box.
+    let box_kind = if is_root_svg {
+        TransformBox::ViewBox
+    } else {
+        TransformBox::of(node)
+    };
+    let measure = box_kind != TransformBox::ViewBox
+        && (node.has_attribute(AId::Transform) || node.has_attribute(AId::TransformOrigin))
+        && BOX_DEPTH.with(|d| d.get()) < MAX_BOX_DEPTH;
 
-    let object_bbox = || g.bounding_box().and_then(|r| r.to_non_zero_rect());
+    if measure {
+        BOX_DEPTH.with(|d| d.set(d.get() + 1));
+        collect_children(cache, &mut g);
+        let bbox = match box_kind {
+            TransformBox::StrokeBox => g.stroke_bounding_box(),
+            _ => g.bounding_box(),
+        };
+        if let Some(bbox) = bbox {
+            let new_transform = node.resolve_transform_in(AId::Transform, state, Some(bbox));
+            if new_transform != transform {
+                transform = new_transform;
+                // Rebuild `g` fresh so its lazy bounding-box cache is cleared too.
+                g = Group {
+                    id: g.id,
+                    transform,
+                    abs_transform: parent.abs_transform.pre_concat(transform),
+                    opacity,
+                    blend_mode,
+                    isolate,
+                    clip_path: None,
+                    mask: None,
+                    filters: Vec::new(),
+                    is_context_element: false,
+                    ..Group::empty()
+                };
+                collect_children(cache, &mut g);
+            }
+        }
+        BOX_DEPTH.with(|d| d.set(d.get() - 1));
+    } else {
+        collect_children(cache, &mut g);
+    }
 
     // `mask` and `filter` cannot be set on `clipPath` children.
     // But `clip-path` can.
 
     let mut clip_path = None;
-    if let Some(link) = node
-        .attribute::<SvgNode>(AId::ClipPath)
-        .filter(|link| link.tag_name() == Some(EId::ClipPath))
-    {
-        clip_path = super::clippath::convert(link, state, &object_bbox, cache);
-        if clip_path.is_none() {
-            return None;
+    // CSS basic shapes in `clip-path` (`circle()`, `inset()`, ...), only with `modern_units`.
+    let mut basic = super::basic_shape::Shape::NotShape;
+    if state.opt.modern_units {
+        if let Some(value) = node.attribute::<&str>(AId::ClipPath) {
+            if super::basic_shape::is_shape(value) {
+                basic = super::basic_shape::convert(value, node, state, &mut g, cache);
+            }
+        }
+    }
+    let object_bbox = || g.bounding_box().and_then(|r| r.to_non_zero_rect());
+    match basic {
+        super::basic_shape::Shape::Clip(c) => clip_path = Some(c),
+        super::basic_shape::Shape::Empty => return None,
+        super::basic_shape::Shape::NotShape => {
+            if let Some(link) = node
+                .attribute::<SvgNode>(AId::ClipPath)
+                .filter(|link| link.tag_name() == Some(EId::ClipPath))
+            {
+                clip_path = super::clippath::convert(link, state, &object_bbox, cache);
+                if clip_path.is_none() {
+                    return None;
+                }
+            }
         }
     }
 
@@ -834,6 +892,9 @@ fn convert_path(
     let has_bbox = tiny_skia_path.bounds().width() > 0.0 && tiny_skia_path.bounds().height() > 0.0;
     let mut fill = super::style::resolve_fill(node, has_bbox, state, cache);
     let mut stroke = super::style::resolve_stroke(node, has_bbox, state, cache);
+    if let Some(stroke) = stroke.as_mut() {
+        adjust_stroke(node, parent.abs_transform, stroke);
+    }
     let mut visible = visibility == Visibility::Visible;
     let rendering_mode: ShapeRendering = node
         .find_attribute(AId::ShapeRendering)
@@ -887,7 +948,7 @@ fn convert_path(
     }
 
     let mut marker = None;
-    if marker::is_valid(node) && visibility == Visibility::Visible {
+    if marker::is_valid(node, state.opt.modern_units) && visibility == Visibility::Visible {
         let mut marker_group = Group {
             abs_transform: parent.abs_transform,
             ..Group::empty()
@@ -992,6 +1053,17 @@ pub fn svg_paint_order_to_usvg(order: svgtypes::PaintOrder) -> PaintOrder {
 
 impl SvgNode<'_, '_> {
     pub(crate) fn resolve_transform(&self, transform_aid: AId, state: &State) -> Transform {
+        self.resolve_transform_in(transform_aid, state, None)
+    }
+
+    /// The transform with its origin resolved in `bbox` (the element's own box) or, with `None`,
+    /// in the view box.
+    pub(crate) fn resolve_transform_in(
+        &self,
+        transform_aid: AId,
+        state: &State,
+        bbox: Option<Rect>,
+    ) -> Transform {
         let mut transform: Transform = self.attribute(transform_aid).unwrap_or_default();
         let transform_origin = self
             .attribute::<TransformOrigin>(AId::TransformOrigin)
@@ -1007,6 +1079,27 @@ impl SvgNode<'_, '_> {
                     None
                 }
             });
+
+        if let Some(bbox) = bbox {
+            // The origin counts from the corner of the box, and its percentages are of the box.
+            let (x_offset, y_offset) = match transform_origin {
+                Some(o) => (o.x_offset, o.y_offset),
+                None => (Length::zero(), Length::zero()),
+            };
+            let resolve = |len: Length, size: f32, aid: AId| {
+                if len.unit == Unit::Percent {
+                    len.number as f32 * size / 100.0
+                } else {
+                    convert_length(len, *self, aid, Units::UserSpaceOnUse, state)
+                }
+            };
+            let dx = bbox.x() + resolve(x_offset, bbox.width(), AId::Width);
+            let dy = bbox.y() + resolve(y_offset, bbox.height(), AId::Height);
+            return Transform::default()
+                .pre_translate(dx, dy)
+                .pre_concat(transform)
+                .pre_translate(-dx, -dy);
+        }
 
         if let Some(transform_origin) = transform_origin {
             let dx = convert_length(
@@ -1030,5 +1123,56 @@ impl SvgNode<'_, '_> {
         }
 
         transform
+    }
+}
+
+/// The thread-local depth of boxed `transform-box` conversions in progress.
+const MAX_BOX_DEPTH: u32 = 4;
+
+std::thread_local! {
+    static BOX_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The reference box of `transform-origin`.
+#[derive(Clone, Copy, PartialEq)]
+enum TransformBox {
+    ViewBox,
+    FillBox,
+    StrokeBox,
+}
+
+impl TransformBox {
+    fn of(node: SvgNode) -> TransformBox {
+        match node.attribute::<&str>(AId::TransformBox) {
+            Some("fill-box") | Some("content-box") => TransformBox::FillBox,
+            Some("stroke-box") | Some("border-box") => TransformBox::StrokeBox,
+            _ => TransformBox::ViewBox,
+        }
+    }
+}
+
+/// `vector-effect: non-scaling-stroke`: the width and the dashes keep their size in the viewport
+/// whatever the transform of the element: they are divided by its scale. The scale of a transform
+/// that is not uniform is the square root of its determinant.
+/// (`pathLength` dash scaling is already applied by upstream `style::resolve_stroke`.)
+fn adjust_stroke(node: SvgNode, abs_transform: Transform, stroke: &mut Stroke) {
+    let non_scaling = node
+        .attribute::<&str>(AId::VectorEffect)
+        .map(|v| v.split_whitespace().any(|w| w == "non-scaling-stroke"))
+        .unwrap_or(false);
+    if non_scaling {
+        let det = (abs_transform.sx * abs_transform.sy - abs_transform.kx * abs_transform.ky).abs();
+        let k = det.sqrt();
+        if k.is_finite() && k > 0.0 {
+            if let Some(w) = crate::StrokeWidth::new(stroke.width.get() / k) {
+                stroke.width = w;
+            }
+            if let Some(dashes) = stroke.dasharray.as_mut() {
+                for d in dashes.iter_mut() {
+                    *d /= k;
+                }
+                stroke.dashoffset /= k;
+            }
+        }
     }
 }

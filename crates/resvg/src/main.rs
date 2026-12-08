@@ -598,6 +598,9 @@ fn parse_args() -> Result<Args, String> {
         default_size,
         max_depth: DEFAULT_MAX_DEPTH,
         style_sheet,
+        prefers_dark: false,
+        modern_units: false,
+        max_nodes: None,
     };
 
     Ok(Args {

@@ -7,7 +7,7 @@ use crate::render::Context;
 
 pub fn apply(
     mask: &usvg::Mask,
-    ctx: &Context,
+    ctx: &Context<'_>,
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::Pixmap,
 ) {

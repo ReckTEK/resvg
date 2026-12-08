@@ -354,9 +354,16 @@ pub struct TextSpan {
     pub(crate) word_spacing: f32,
     pub(crate) text_length: Option<f32>,
     pub(crate) length_adjust: LengthAdjust,
+    pub(crate) features: Vec<([u8; 4], u32)>,
 }
 
 impl TextSpan {
+    /// OpenType features to switch on or off while shaping this span, as a tag and a value, from
+    /// `font-feature-settings` and the `font-variant-*` properties. Later entries win.
+    pub fn features(&self) -> &[([u8; 4], u32)] {
+        &self.features
+    }
+
     /// A span start in bytes.
     ///
     /// Offset is relative to the parent text chunk and not the parent text element.

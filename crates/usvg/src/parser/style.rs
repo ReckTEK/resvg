@@ -110,7 +110,22 @@ pub(crate) fn resolve_stroke(
         cache,
     )?;
 
-    let width = node.resolve_valid_length(AId::StrokeWidth, state, 1.0)?;
+    let width = if state.opt.modern_units {
+        // A negative `stroke-width` is an invalid declaration, which CSS drops: the value of the parent (or 1) stays.
+        let mut width = 1.0;
+        for n in node.ancestors() {
+            if n.has_attribute(AId::StrokeWidth) {
+                let v = n.resolve_length(AId::StrokeWidth, state, 1.0);
+                if v >= 0.0 {
+                    width = v;
+                    break;
+                }
+            }
+        }
+        strict_num::NonZeroPositiveF32::new(width)?
+    } else {
+        node.resolve_valid_length(AId::StrokeWidth, state, 1.0)?
+    };
 
     // Must be bigger than 1.
     let miterlimit = node.find_attribute(AId::StrokeMiterlimit).unwrap_or(4.0);
@@ -252,6 +267,9 @@ fn convert_paint(
                             *opacity = so;
                             Some((Paint::Color(color), None))
                         }
+                        // A gradient that exists but draws nothing (it has no stops) is `none`: the
+                        // fallback is for a reference that finds no paint server (SVG 2). Upstream uses the fallback.
+                        None if state.opt.modern_units && tag_name.is_gradient() => None,
                         None => from_fallback(node, fallback, opacity).map(|p| (p, None)),
                     }
                 } else {
